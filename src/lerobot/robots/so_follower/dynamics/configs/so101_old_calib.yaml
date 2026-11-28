@@ -1,0 +1,71 @@
+# SO101 Follower Arm - Dynamics Configuration (Old Calibration)
+#
+# This configuration file specifies the dynamics model parameters for the SO101
+# follower arm using the "old calibration" URDF where joint zero is set to the
+# fully extended horizontal configuration.
+#
+# Reference URDF:
+#   - Path: SOARM101/SO101/so101_old_calib.urdf
+#   - Description: Old calibration with zero at fully extended position
+#
+# Robot Model:
+#   - Configuration DOF: 6 (5 arm joints + 1 gripper)
+#   - Motor: STS3215 (Feetech)
+#   - Gear ratios: 1/345 for all joints (follower arm)
+#
+# Usage:
+#   from lerobot.robots.so_follower.dynamics import SOArmDynamicsModel
+#   
+#   model = SOArmDynamicsModel(
+#       urdf_path="SOARM101/SO101/so101_old_calib.urdf",
+#       robot_type="so101_follower"
+#   )
+
+# URDF file path (relative to so_follower folder)
+urdf_path: "SOARM101/SO101/so101_old_calib.urdf"
+
+# Robot model type
+robot_type: "so101_follower"
+
+# Calibration version identifier
+calibration_version: "old_calib"
+
+# Motor names in kinematic chain order
+motor_names:
+  - "shoulder_pan"
+  - "shoulder_lift"
+  - "elbow_flex"
+  - "wrist_flex"
+  - "wrist_roll"
+  - "gripper"
+
+# Dynamics computation options
+use_symbolic_compilation: false  # Set to true to compile to casADi functions
+
+# Per-motor calibration parameters (tuned per robot instance)
+# These values will be loaded from calibration JSON files during runtime
+calibration:
+  auto_load: true                    # Auto-load latest calibration artifact
+  calibration_path: null             # Override with explicit path if needed
+
+# Physics-based compensation flags
+gravity_compensation_enabled: true
+damping_compensation_enabled: true
+coriolis_compensation_enabled: true
+
+# Motor current to torque conversion
+current_conversion:
+  current_raw_to_mA: 6.5             # STS3215 motor constant
+  torque_constant_mNm_per_A: 31.8   # Motor torque constant
+
+# Gear ratios (all 1/345 for follower)
+gear_ratios:
+  shoulder_pan: 0.002898550724637681    # 1/345
+  shoulder_lift: 0.002898550724637681
+  elbow_flex: 0.002898550724637681
+  wrist_flex: 0.002898550724637681
+  wrist_roll: 0.002898550724637681
+  gripper: 0.002898550724637681
+
+# Visualization and debugging
+print_model_info: false  # Print model kinematics summary on load

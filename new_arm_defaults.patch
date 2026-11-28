@@ -1,0 +1,342 @@
+--- a/record_wiping.sh
++++ b/record_wiping.sh
+@@ -88,7 +88,7 @@
+     conda run --no-capture-output -n lerobot lerobot-record \
+         --robot.type=so101_follower \
+         --robot.port=/dev/ttyACM0 \
+-        --robot.id=my_arm_001 \
++        --robot.id=my_arm_002 \
+         --robot.cameras="$CAMERAS" \
+         --teleop.type=so101_leader \
+         --teleop.port=/dev/ttyACM1 \
+@@ -121,7 +121,7 @@
+ echo "╔══════════════════════════════════════════════════════════════════════╗"
+ echo "║          WHITEBOARD WIPING — DATA COLLECTION SESSION                ║"
+ echo "╠══════════════════════════════════════════════════════════════════════╣"
+-echo "║  Robot         : SO-101 Follower  robot_id=my_arm_001  /dev/ttyACM0 ║"
++echo "║  Robot         : SO-101 Follower  robot_id=my_arm_002  /dev/ttyACM0 ║"
+ echo "║  Teleop        : SO-101 Leader    leader               /dev/ttyACM1 ║"
+ echo "║  Cameras       : top /dev/video2  ·  corner /dev/video0  640×480    ║"
+ echo "║  Control rate  : 30 Hz  |  Episode: 45 s  |  Reset: 60 s            ║"
+@@ -130,7 +130,7 @@
+ echo "║  Live method   : LPF  (--estimation_method=lpf)                     ║"
+ echo "║  LPF cutoffs   : velocity = 8 Hz  /  accel = 8 Hz  /  current = 5 Hz║"
+ echo "║  Offline recompute (variant builder): 30 Hz @ 8/8/5 Hz              ║"
+-echo "║  Friction cal  : auto-loaded  my_arm_001_dynamics.json              ║"
++echo "║  Friction cal  : auto-loaded  my_arm_002_dynamics.json              ║"
+ echo "╠══════════════════════════════════════════════════════════════════════╣"
+ echo "║  CONDITION MATRIX  (5 shapes × 4 colours × 3 eps = 60 total)        ║"
+ echo "║  Shapes  : horiz · vert · tri · inv-tri · full                       ║"
+--- a/scripts/hpi_build_variant_datasets.py
++++ b/scripts/hpi_build_variant_datasets.py
+@@ -26,7 +26,7 @@
+ 
+ # Step 2: build variants
+ conda run -n lerobot python scripts/hpi_build_variant_datasets.py \\
+-    --robot_id my_arm_001 \\
++    --robot_id my_arm_002 \\
+     --src_root /home/ecappiell/datasets/hpi_experiment/hpi_boxes_standard \\
+     --variants V0 V2 V3
+ """
+@@ -55,7 +55,7 @@
+ 
+ def main() -> None:
+     parser = argparse.ArgumentParser()
+-    parser.add_argument("--robot_id",    default="my_arm_001")
++    parser.add_argument("--robot_id",    default="my_arm_002")
+     parser.add_argument("--robot_type",  default="so101_follower")
+     parser.add_argument("--src_root",
+         default="/home/ecappiell/datasets/hpi_experiment/hpi_boxes_standard")
+--- a/scripts/hpi_build_wiping_variants.py
++++ b/scripts/hpi_build_wiping_variants.py
+@@ -21,7 +21,7 @@
+ Usage
+ -----
+ conda run -n lerobot python scripts/hpi_build_wiping_variants.py \\
+-    --robot_id my_arm_001 \\
++    --robot_id my_arm_002 \\
+     --src_root ~/datasets/hpi_experiment/wiping \\
+     --variants V0 V1 V2 V3
+ """
+@@ -50,7 +50,7 @@
+ 
+ def main() -> None:
+     parser = argparse.ArgumentParser()
+-    parser.add_argument("--robot_id",    default="my_arm_001")
++    parser.add_argument("--robot_id",    default="my_arm_002")
+     parser.add_argument("--robot_type",  default="so101_follower")
+     parser.add_argument("--src_root",
+         default="/home/ecappiell/datasets/hpi_experiment/wiping")
+--- a/scripts/hpi_cutoff_sweep.py
++++ b/scripts/hpi_cutoff_sweep.py
+@@ -43,12 +43,12 @@
+ 
+ def main() -> None:
+     parser = argparse.ArgumentParser()
+-    parser.add_argument("--robot_id",       default="my_arm_001")
++    parser.add_argument("--robot_id",       default="my_arm_002")
+     parser.add_argument("--robot_type",     default="so101_follower")
+     parser.add_argument("--dataset_root",
+-        default="/home/ecappiell/datasets/hpi_experiment/hpi_boxes_ground_truth_replay")
++        required=True)
+     parser.add_argument("--dataset_repo_id",
+-        default="ecappiell/hpi_boxes_ground_truth_replay")
++        required=True)
+     parser.add_argument("--output_dir",     default="outputs/t3_cutoff_sweep")
+     parser.add_argument("--joints",         nargs="+", default=["wrist_flex"])
+     parser.add_argument("--show_progress",  action="store_true")
+--- a/scripts/hpi_ekf_tune.py
++++ b/scripts/hpi_ekf_tune.py
+@@ -24,7 +24,7 @@
+ Outputs a JSON report and a console summary. Run with the current worktree on PYTHONPATH:
+ 
+     PYTHONPATH=$(pwd)/src conda run -n lerobot python scripts/hpi_ekf_tune.py \
+-        --robot_id my_arm_001
++        --robot_id my_arm_002
+ """
+ 
+ from __future__ import annotations
+@@ -222,12 +222,12 @@
+ 
+ def main() -> None:
+     p = argparse.ArgumentParser(description="Offline EKF tuning / η magnitude calibration")
+-    p.add_argument("--robot_id", default="my_arm_001")
++    p.add_argument("--robot_id", default="my_arm_002")
+     p.add_argument("--robot_type", default="so101_follower")
+-    p.add_argument("--dataset_repo_id", default="ecappiell/hpi_boxes_ground_truth_replay_qs")
++    p.add_argument("--dataset_repo_id", required=True)
+     p.add_argument(
+         "--dataset_root",
+-        default="/home/ecappiell/datasets/hpi_experiment/hpi_boxes_ground_truth_replay_qs",
++        required=True,
+     )
+     p.add_argument("--loaded_window", nargs=2, type=float, default=[11.0, 55.0],
+                    help="seconds [start end] where the known mass is held")
+--- a/scripts/hpi_fit_calibration_ab.py
++++ b/scripts/hpi_fit_calibration_ab.py
+@@ -17,7 +17,7 @@
+ the residual of a specific calibration.
+ 
+     PYTHONPATH=$(pwd)/src conda run -n lerobot python scripts/hpi_fit_calibration_ab.py \
+-        --robot_id my_arm_001 --apply
++        --robot_id my_arm_002 --apply
+ """
+ 
+ from __future__ import annotations
+@@ -45,14 +45,14 @@
+ 
+ def main() -> None:
+     p = argparse.ArgumentParser(description=__doc__)
+-    p.add_argument("--robot_id", default="my_arm_001")
++    p.add_argument("--robot_id", default="my_arm_002")
+     p.add_argument("--robot_type", default="so101_follower")
+-    p.add_argument("--freespace_repo_id", default="ecappiell/so101_freespace")
+-    p.add_argument("--freespace_root", default="/home/ecappiell/datasets/so101_freespace")
+-    p.add_argument("--loaded_repo_id", default="ecappiell/hpi_boxes_ground_truth_replay_qs")
++    p.add_argument("--freespace_repo_id", required=True)
++    p.add_argument("--freespace_root", required=True)
++    p.add_argument("--loaded_repo_id", required=True)
+     p.add_argument("--loaded_root",
+-                   default="/home/ecappiell/datasets/hpi_experiment/hpi_boxes_ground_truth_replay_qs")
+-    p.add_argument("--episode_mass_g", default="0:1.0,1:48.1,2:101.6,3:202.9,4:0.0",
++                   required=True)
++    p.add_argument("--episode_mass_g", required=True,
+                    help="episode:true_mass_g map for the loaded dataset")
+     p.add_argument("--window", nargs=2, type=float, default=[11.0, 55.0])
+     p.add_argument("--min_vel_rad_s", type=float, default=0.05)
+--- a/scripts/hpi_friction_refit.py
++++ b/scripts/hpi_friction_refit.py
+@@ -16,7 +16,7 @@
+ rich range of speeds for ~1 min so each joint sees varied velocity.
+ 
+     PYTHONPATH=$(pwd)/src conda run -n lerobot python scripts/hpi_friction_refit.py \
+-        --dataset_repo_id <user/free_space> --dataset_root <path> --robot_id my_arm_001
++        --dataset_repo_id <user/free_space> --dataset_root <path> --robot_id my_arm_002
+ """
+ 
+ from __future__ import annotations
+@@ -33,7 +33,7 @@
+     p = argparse.ArgumentParser(description="Re-fit friction from a free-space recording")
+     p.add_argument("--dataset_repo_id", required=True)
+     p.add_argument("--dataset_root", required=True)
+-    p.add_argument("--robot_id", default="my_arm_001")
++    p.add_argument("--robot_id", default="my_arm_002")
+     p.add_argument("--robot_type", default="so101_follower")
+     p.add_argument("--episodes", nargs="*", type=int, default=None,
+                    help="episode indices to use (default: all). Use only 0-load episodes.")
+--- a/scripts/hpi_load_dependent_calibration.py
++++ b/scripts/hpi_load_dependent_calibration.py
+@@ -107,7 +107,7 @@
+ Usage
+ -----
+ conda run -n lerobot python scripts/hpi_load_dependent_calibration.py \\
+-    --robot_id my_arm_001 \\
++    --robot_id my_arm_002 \\
+     --dataset_root ~/datasets/hpi_experiment/hpi_boxes_ground_truth_replay_qs \\
+     --dataset_repo_id ecappiell/hpi_boxes_ground_truth_replay_qs \\
+     --show_progress
+@@ -320,13 +320,13 @@
+ 
+ def main() -> None:
+     parser = argparse.ArgumentParser()
+-    parser.add_argument("--robot_id", default="my_arm_001")
++    parser.add_argument("--robot_id", default="my_arm_002")
+     parser.add_argument("--robot_type", default="so101_follower")
+     parser.add_argument(
+         "--dataset_root",
+-        default="/home/ecappiell/datasets/hpi_experiment/hpi_boxes_ground_truth_replay_qs",
++        required=True,
+     )
+-    parser.add_argument("--dataset_repo_id", default="ecappiell/hpi_boxes_ground_truth_replay_qs")
++    parser.add_argument("--dataset_repo_id", required=True)
+     parser.add_argument("--output_dir", default="outputs/load_dependent_calibration")
+     parser.add_argument(
+         "--output",
+--- a/scripts/hpi_offline_weight_validation.py
++++ b/scripts/hpi_offline_weight_validation.py
+@@ -29,7 +29,7 @@
+ Usage
+ -----
+ conda run -n lerobot python scripts/hpi_offline_weight_validation.py \\
+-    --robot_id my_arm_001 \\
++    --robot_id my_arm_002 \\
+     --dataset_root /home/ecappiell/datasets/hpi_experiment/hpi_boxes_ground_truth_replay_qs
+ 
+ Outputs (under --output_dir, default outputs/t2_weight_validation/)
+@@ -288,12 +288,12 @@
+ 
+ def main() -> None:
+     parser = argparse.ArgumentParser()
+-    parser.add_argument("--robot_id",         default="my_arm_001")
++    parser.add_argument("--robot_id",         default="my_arm_002")
+     parser.add_argument("--robot_type",       default="so101_follower")
+     parser.add_argument("--dataset_root",
+-        default="/home/ecappiell/datasets/hpi_experiment/hpi_boxes_ground_truth_replay_qs")
++        required=True)
+     parser.add_argument("--dataset_repo_id",
+-        default="ecappiell/hpi_boxes_ground_truth_replay_qs")
++        required=True)
+     parser.add_argument("--output_dir",       default="outputs/t2_weight_validation")
+     parser.add_argument("--levels",           nargs="+", default=["L0", "L1", "L2", "L3"],
+         help="Complexity ladder to evaluate: L0=gravity-only (TA-VLA baseline), "
+--- a/scripts/hpi_recompute_dataset_ekf.py
++++ b/scripts/hpi_recompute_dataset_ekf.py
+@@ -15,7 +15,7 @@
+     PYTHONPATH=$(pwd)/src conda run -n lerobot python scripts/hpi_recompute_dataset_ekf.py \
+         --src_root  ~/datasets/hpi_experiment/hpi_boxes_standard \
+         --dst_root  ~/datasets/hpi_experiment/hpi_boxes_standard_ekf \
+-        --robot_id  my_arm_001
++        --robot_id  my_arm_002
+ """
+ 
+ from __future__ import annotations
+@@ -55,7 +55,7 @@
+     p = argparse.ArgumentParser(description=__doc__)
+     p.add_argument("--src_root", required=True)
+     p.add_argument("--dst_root", required=True)
+-    p.add_argument("--robot_id", default="my_arm_001")
++    p.add_argument("--robot_id", default="my_arm_002")
+     p.add_argument("--robot_type", default="so101_follower")
+     p.add_argument("--overwrite", action="store_true")
+     args = p.parse_args()
+--- a/scripts/hpi_tare_zero_load.py
++++ b/scripts/hpi_tare_zero_load.py
+@@ -19,7 +19,7 @@
+ workspace is a fine alternative (``--dataset_repo_id/--dataset_root/--episodes``).
+ 
+     PYTHONPATH=$(pwd)/src conda run -n lerobot python scripts/hpi_tare_zero_load.py \
+-        --robot_id my_arm_001 --apply
++        --robot_id my_arm_002 --apply
+ """
+ 
+ from __future__ import annotations
+@@ -33,13 +33,13 @@
+ 
+ def main() -> None:
+     p = argparse.ArgumentParser(description=__doc__)
+-    p.add_argument("--robot_id", default="my_arm_001")
++    p.add_argument("--robot_id", default="my_arm_002")
+     p.add_argument("--robot_type", default="so101_follower")
+-    p.add_argument("--dataset_repo_id", default="ecappiell/hpi_boxes_ground_truth_replay_qs")
++    p.add_argument("--dataset_repo_id", required=True)
+     p.add_argument("--dataset_root",
+-                   default="/home/ecappiell/datasets/hpi_experiment/hpi_boxes_ground_truth_replay_qs")
+-    p.add_argument("--episodes", nargs="*", type=int, default=[4],
+-                   help="EMPTY-GRIPPER episode indices (default: 4 = the 0 g control)")
++                   required=True)
++    p.add_argument("--episodes", nargs="*", type=int, required=True,
++                   help="EMPTY-GRIPPER episode indices (e.g. the 0 g control episode)")
+     p.add_argument("--window", nargs=2, type=float, default=[11.0, 55.0],
+                    help="time window (s) to average over; use 0 1e9 for full episodes")
+     p.add_argument("--estimation_method", default="ekf", choices=["ekf", "lpf"])
+--- a/scripts/run_wiping_pipeline.sh
++++ b/scripts/run_wiping_pipeline.sh
+@@ -55,7 +55,7 @@
+ 
+     conda run --no-capture-output -n lerobot \
+         python scripts/hpi_build_wiping_variants.py \
+-            --robot_id my_arm_001 \
++            --robot_id my_arm_002 \
+             --src_root "$SRC_ROOT" \
+             --variants_root "$VARIANTS_ROOT" \
+             --variants V0 V1 V2 V3 \
+--- a/src/lerobot/scripts/benchmark_estimators.py
++++ b/src/lerobot/scripts/benchmark_estimators.py
+@@ -42,7 +42,7 @@
+ 
+     lerobot-benchmark-estimators \\
+         --csv_path=motor_recordings/full_arm_slow_movement.csv \\
+-        --robot_id=my_arm_001 \\
++        --robot_id=my_arm_002 \\
+         --visualize=true
+ 
+ Example — only LPF with custom cutoff:
+--- a/src/lerobot/scripts/replay_motor_bus.py
++++ b/src/lerobot/scripts/replay_motor_bus.py
+@@ -50,7 +50,7 @@
+         --csv_path=motor_recordings/full_arm_slow_movement.csv \\
+         --enable_torque_estimator=true \\
+         --estimation_method=lpf \\
+-        --robot_id=my_arm_001
++        --robot_id=my_arm_002
+ 
+ Example — tune static-gate threshold and compare in Rerun:
+ 
+@@ -66,7 +66,7 @@
+         --csv_path=motor_recordings/full_arm_slow_movement.csv \\
+         --enable_torque_estimator=true \\
+         --estimation_method=ekf \\
+-        --robot_id=my_arm_001 \\
++        --robot_id=my_arm_002 \\
+         --ekf_Q_tau_ext=0.05 \\
+         --ekf_Q_dq=0.03
+ """
+--- a/src/lerobot/scripts/replay_motor_bus_episode.py
++++ b/src/lerobot/scripts/replay_motor_bus_episode.py
+@@ -29,7 +29,7 @@
+     lerobot-record-motor-bus \\
+         --robot.type=so101_follower \\
+         --robot.port=/dev/ttyACM0 \\
+-        --robot.id=my_arm_001 \\
++        --robot.id=my_arm_002 \\
+         --teleop.type=so101_leader \\
+         --teleop.port=/dev/ttyACM1 \\
+         --duration_s=20 \\
+@@ -40,7 +40,7 @@
+     lerobot-replay-motor-bus-episode \\
+         --robot.type=so101_follower \\
+         --robot.port=/dev/ttyACM0 \\
+-        --robot.id=my_arm_001 \\
++        --robot.id=my_arm_002 \\
+         --csv_path=motor_recordings/boxes/no_box.csv \\
+         --output_dir=motor_recordings/boxes \\
+         --session_name=heavy_box
+@@ -48,7 +48,7 @@
+     # 3. Compare the two recordings side-by-side
+     lerobot-benchmark-estimators \\
+         --csv_path=motor_recordings/boxes/heavy_box.csv \\
+-        --robot_id=my_arm_001 \\
++        --robot_id=my_arm_002 \\
+         --visualize=true
+ 
+ Safety notes:
