@@ -4643,6 +4643,104 @@ offline variant builder and the deploy-time `VariantObsProcessorStep` compute th
 
 ---
 
+## E032 — Payload visibility on the new arm (orange_robot, Thor): static gate, gearbox holding, load-dependent friction
+
+**Date:** 2026-11-30
+**Type:** analysis
+**Status:** completed (detection works; magnitude not calibrated — κ open)
+
+**Goal:**
+Check that the estimated TCP force on the new arm actually responds to a held item before
+using it in the tilted-whiteboard experiment: does `tcp/wrench/fz` (world, up) change when the
+gripper picks something up, and how well does it match the item's mass?
+
+**Setup:**
+| Item | Value |
+|---|---|
+| Robot | SO-101 follower `orange_robot` on Jetson Thor (aarch64, CUDA 13) |
+| Environment | micromamba env `lerobot` (conda-forge pinocchio 3.9.0 + casadi 3.7.2, torch 2.11+cu130 via uv) — EKF genuinely active (pip `pin` has no `pinocchio.casadi`; without it `ekf` silently falls back to LPF) |
+| Friction calibration | `orange_robot_dynamics.json` (2026-11-30), `stribeck_load_dep` all joints, κ ≈ 1e-11 (unloaded sweep) |
+| Tare | none |
+| Estimator | EKF, `--use_static_gate=false` (new flag, see below) |
+| Item | 123.5 g (kitchen scale) |
+
+**Command:**
+```bash
+lerobot-record --robot.type=so101_follower --robot.id=orange_robot ... \
+  --enable_torque_estimator=true --estimation_method=ekf --use_static_gate=false \
+  --dataset.repo_id=local/weigh_test2 --dataset.root=~/datasets/hpi_experiment/weigh_test2 \
+  --dataset.episode_time_s=150 --dataset.num_episodes=1
+python scripts/hpi_weigh_while_moving.py --dataset_repo_id local/weigh_test2 \
+  --dataset_root ~/datasets/hpi_experiment/weigh_test2 --holding_gripper_range 25 40
+```
+
+**Findings:**
+
+1. **Static-friction gate hides small payloads.** With κ ≈ 0 the gate auto-resolves ON
+   (`_resolve_static_gate`) and absorbs standstill joint torque up to the breakaway friction
+   Fc + Fs (shoulder_lift 0.334, elbow_flex 0.311, others ≈ 0.098 N·m). Simulated
+   gravity-balanced static loads (typical pose 0/−40/40/60/0°): 100 g → 9 g seen with the gate
+   ON vs 78 g with it OFF; 200 g → 50 g vs 157 g. Added `--use_static_gate` to
+   `lerobot-record` / `lerobot-teleoperate` (default None = unchanged auto behaviour).
+
+2. **At standstill the payload is not observable even with the gate OFF** (`pick_test`,
+   hold-still protocol). The gearbox holds most of the gravity load: shoulder_lift
+   τ_motor −0.066 vs τ_gravity −0.352 N·m (motor carries < 20 %). Empty-closed vs holding
+   segments gave the same fz (−2.11 / −2.03 / −2.09 N). Arm-joint `current_raw` while still
+   only toggles between 0, 1, 2 LSB; 1 LSB ≈ 0.071 N·m at the joint (6.5 mA × 31.8 mN·m/A ×
+   345) ≈ ±0.45 N (~45 g) at the TCP. The ±1.15 N 4 Hz ripple in fz is entirely
+   shoulder_lift τ_ext (corr = 1.00).
+
+3. **While moving, every pick is detected.** New script `scripts/hpi_weigh_while_moving.py`
+   uses only slow up/down TCP strokes and labels "holding" from the gripper (position range
+   AND `gripper.current_raw` > 10 — a half-open idle gripper reads 0–5, a gripper squeezing
+   the item 18–28; position alone over-counted 7 vs 3 in `weigh_test`).
+
+   | Recording | Picks (gripper) | Seen by force | Mass est. (median, up/down average) |
+   |---|---|---|---|
+   | weigh_test | 3 | 3 | 396 g |
+   | weigh_test2 | 5 | 5 | 287 g (222–325) |
+
+4. **Magnitude is biased and strongly direction-dependent** (weigh_test2, true 123.5 g =
+   1.21 N):
+
+   | Stroke | Δfz loaded − empty | vs true |
+   |---|---|---|
+   | Up | +4.8 … +6.1 N | ≈ 4.6× |
+   | Down | −0.5 … +0.6 N | ≈ 0 |
+   | (Up + Down)/2 | ≈ 2.8 N | ≈ 2.3× |
+
+   Lifting: the motor carries gravity plus extra friction that grows with load (effective
+   forward gear efficiency ≈ 20 %). Lowering: the load back-drives the gear and friction
+   absorbs essentially all of it. This is the load-dependent friction (κ·N) that the unloaded
+   calibration cannot identify (same limitation as E006/E021–E023, now on the new arm and much
+   larger than assumed). Up/down averaging does NOT cancel it because the two directions are
+   not symmetric.
+
+**Implications for the tilted-whiteboard experiment:**
+- Contact / no-contact detection from the force is usable (8/8 picks detected, no false
+  positives in the two moving recordings).
+- Absolute force values (N) are not trustworthy and depend on motion direction; do not report
+  them as physical Newtons. Same pressing force can read differently per wiping direction.
+- Pressing while the arm is stationary (pen held still on the board) may be invisible —
+  check this explicitly in Phase 3.
+- Whatever static-gate setting is used, it must be identical at record and deploy time.
+
+**Output files:**
+- `scripts/hpi_count_picks.py` (static/hold-still analysis), `scripts/hpi_weigh_while_moving.py`
+- `outputs/count_picks/20261130_153033/`, `outputs/weigh_while_moving/20261130_155443/` (local, git-ignored)
+- Datasets (local only): `~/datasets/hpi_experiment/{pick_test,weigh_test,weigh_test2}`
+
+**Action items:**
+- [ ] Load-dependent (κ) calibration for `orange_robot` with known masses (0 / ~50 / 123.5 /
+      ~250 g) via `scripts/hpi_load_dependent_calibration.py` (E021–E023 workflow).
+- [ ] Zero-load tare (`scripts/hpi_tare_zero_load.py`) with the EKF environment.
+- [ ] Decide the static-gate setting for recording + deployment; `lerobot-rollout` has no
+      `--use_static_gate` yet.
+- [ ] Add the stationary-pressing and direction-dependence risks to the proposal (§5).
+
+---
+
 <!--
 ## E### — Title
 
