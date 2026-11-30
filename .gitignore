@@ -186,3 +186,6 @@ graphify-out/*
 !graphify-out/branches/
 graphify-out/branches/*
 !graphify-out/branches/*.json
+
+# Small experiment datasets/figures kept in the repo (E032+); LeRobot datasets contain a data/ dir
+!experiments/*/datasets/*/data/

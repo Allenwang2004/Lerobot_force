@@ -4728,8 +4728,9 @@ python scripts/hpi_weigh_while_moving.py --dataset_repo_id local/weigh_test2 \
 
 **Output files:**
 - `scripts/hpi_count_picks.py` (static/hold-still analysis), `scripts/hpi_weigh_while_moving.py`
-- `outputs/count_picks/20261130_153033/`, `outputs/weigh_while_moving/20261130_155443/` (local, git-ignored)
-- Datasets (local only): `~/datasets/hpi_experiment/{pick_test,weigh_test,weigh_test2}`
+- In the repo: `experiments/e032/` — datasets `pick_test`, `weigh_test`, `weigh_test2` and
+  their figures/CSVs (see `experiments/e032/README.md` for reproduce commands)
+- Originals on the Thor: `~/datasets/hpi_experiment/{pick_test,weigh_test,weigh_test2}`
 
 **Action items:**
 - [ ] Load-dependent (κ) calibration for `orange_robot` with known masses (0 / ~50 / 123.5 /
