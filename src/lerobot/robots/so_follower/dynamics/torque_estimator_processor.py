@@ -76,12 +76,14 @@ def make_so_torque_pipeline_steps(
     contact_on_threshold_n: float | None = None,
     contact_off_threshold_n: float | None = None,
     press_axis_sign: float = 1.0,
+    use_static_gate: bool | None = None,
 ) -> list:
     """Return the SO arm torque estimation pipeline steps (ready to append to a processor).
 
     When ``contact_on_threshold_n`` is set, a ``ContactDetectorProcessorStep`` is
     appended after the TCP wrench step. ``contact_off_threshold_n`` defaults to half
-    of the on threshold.
+    of the on threshold. ``use_static_gate`` overrides the static-friction gate
+    (None = auto from the friction calibration, see ``_resolve_static_gate``).
     """
     from lerobot.robots.so_follower.dynamics.tcp_wrench_processor import TCPWrenchProcessorStep
     from lerobot.robots.so_follower.observation_processors import (
@@ -99,6 +101,7 @@ def make_so_torque_pipeline_steps(
             robot_id=robot_id,
             estimation_method=estimation_method,
             use_codegen=use_codegen,
+            use_static_gate=use_static_gate,
         ),
         TCPWrenchProcessorStep(
             motor_names=motor_names,

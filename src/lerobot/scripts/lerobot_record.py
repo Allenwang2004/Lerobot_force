@@ -229,6 +229,12 @@ class RecordConfig:
     # from the first 0.3 s, so keep the arm still in free space at start-up.
     contact_on_threshold_n: float | None = None
     contact_off_threshold_n: float | None = None
+    # Static-friction gate of the torque estimator. None = auto (ON unless the friction
+    # calibration has an identifiable load coefficient kappa). At standstill the gate
+    # absorbs joint torque up to the breakaway friction, which hides small payloads;
+    # set false to see static loads (e.g. weighing) at the cost of a friction offset.
+    # Use the same setting at record and deploy time.
+    use_static_gate: bool | None = None
 
     def __post_init__(self):
         if self.teleop is None:
@@ -445,6 +451,7 @@ def record(
                     press_axis_sign=cfg.press_axis_sign,
                     contact_on_threshold_n=cfg.contact_on_threshold_n,
                     contact_off_threshold_n=cfg.contact_off_threshold_n,
+                    use_static_gate=cfg.use_static_gate,
                 )
             active_motor_names = motor_names
             logging.info("Torque estimator pipeline enabled for %s", ", ".join(motor_names))
