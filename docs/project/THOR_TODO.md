@@ -1,0 +1,284 @@
+# Thor 待辦清單（branch `groot-n1.7-force`）
+
+建立日期：2026-12-01　｜　手臂：`orange_robot`（SO-101 follower，Jetson AGX Thor）　｜　對應文件：`TODO_weight_sorting.md`、`EXPERIMENT_JOURNAL.md` E032、`PROPOSAL_tilted_whiteboard_force_vla.md`
+
+這份清單照執行順序排列。每一步都寫了「怎麼確認做對了」。標 **【未驗證】** 的地方是在 Mac 上沒辦法確認、要在 Thor 上第一次試的。
+
+## 0. 這個 branch 是什麼、和 Thor 上現有環境的關係
+
+- `groot-n1.7-force` = 官方 LeRobot（2026-11-30 的 main，0.7.1）+ 我們的力估計功能（從 `groot-n1.5` 搬過來）。GR00T 直接用官方的 N1.7；這個 branch 沒有 N1.5。
+- 官方這段時間的大改動，會影響 Thor 的有：
+  - 馬達通訊換成 Rust 的 `rustypot` 套件（`lerobot[feetech]` 會裝）。電流、負載、速度的解碼方式和舊版一樣（已對照原始碼確認），所以力估計的輸入不變。
+  - 套件版本：transformers 5.22、torch 2.7–2.15、numpy 2.0–2.2。
+  - 顯示可以選 Rerun 或 Foxglove（`--display_mode`，預設 rerun）。我們的 SO-arm 版面（Contact 分頁）只在 Rerun 下出現。
+  - `lerobot-rollout` 的推論設定改了，指令以這份文件為準，不要用舊的 rollout 指令。
+- **Thor 上現有的 micromamba 環境 `lerobot`（E032 用的）不要動**，留著重現 E032。這份清單建一個新環境 `lerobot07`，程式也 clone 到新的資料夾。
+- 校正檔的位置和舊版相同（`~/.cache/huggingface/lerobot/calibration/robots/so_follower/`），新舊環境共用，不用重新校正。
+
+---
+
+## 1. 系統檢查
+
+```bash
+cat /etc/nv_tegra_release      # 預期 R39（JetPack 7.2）
+nvidia-smi                     # 預期 CUDA 13.x、NVIDIA Thor
+df -h ~                        # 預留 40 GB 以上：環境約 10 GB、GR00T N1.7 + Cosmos-Reason2-2B 權重約 10 GB、資料集
+sudo nvpmodel -m 0 && sudo jetson_clocks   # 最高效能模式；量推論速度前一定要做
+```
+
+- [ ] JetPack / CUDA 版本記下來（之後寫進 journal）
+- [ ] 磁碟空間足夠
+
+## 2. 取得程式碼
+
+```bash
+cd ~
+git clone https://github.com/Allenwang2004/Lerobot_force.git Lerobot_force
+cd Lerobot_force
+git checkout groot-n1.7-force
+git log -1 --oneline          # 記下 commit，之後每個實驗都要對應到它
+ls src/lerobot/robots/so_follower/SOARM101/SO101/so101_new_calib.urdf   # URDF 現在有進 git，應該存在
+```
+
+- [ ] URDF 存在（以前 `.gitignore` 排除了它，Thor 上是手動複製的；現在不用了）
+
+## 3. 建立 micromamba 環境 `lerobot07`
+
+pinocchio 和 casadi 一定要用 conda-forge 版本。pip 的 `pin` 沒有 `pinocchio.casadi`，EKF 會**靜默退回 LPF**（E032 踩過）。
+
+```bash
+micromamba create -y -n lerobot07 -c conda-forge \
+  "python=3.12" "blas=*=openblas" "pinocchio>=3.9,<4.0" "casadi>=3.7" \
+  "coal-python>=3.0" "eigenpy>=3.0" "scipy>=1.14" "ffmpeg>=7" pip
+micromamba activate lerobot07
+export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH   # environment.yml 也設這個；寫進 ~/.bashrc 或每次啟動時設
+```
+
+### 3.1 PyTorch（先裝，避免被其他套件裝成 CPU 版）
+
+E032 的環境是 `torch 2.11+cu130`，用 uv 從 PyPI 裝的。先看舊環境實際裝了什麼，照同一個方式裝：
+
+```bash
+micromamba run -n lerobot python -c "import torch, torchvision; print(torch.__version__, torchvision.__version__, torch.version.cuda, torch.cuda.is_available())"
+```
+
+- 方式 A（和 E032 相同，PyPI 的 aarch64 CUDA 13 wheel）：
+  ```bash
+  pip install "torch==<舊環境的版本>" "torchvision==<舊環境的版本>"
+  ```
+- 方式 B（方式 A 抓到 CPU 版時才用）：NVIDIA Jetson AI Lab 的套件來源（官方 GR00T-on-Thor 教學用這個，裝的是 torch 2.10）：
+  ```bash
+  pip install torch torchvision --index-url https://pypi.jetson-ai-lab.io/sbsa/cu130
+  ```
+
+確認：
+```bash
+python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+- [ ] `torch.cuda.is_available()` 是 `True`，裝置是 NVIDIA Thor
+- [ ] 版本在 2.7 到 2.15 之間（新版 LeRobot 的要求）
+
+### 3.2 LeRobot 本體
+
+```bash
+cd ~/Lerobot_force
+pip install -e ".[hardware,feetech,viz,dataset,groot,test]"
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"   # 再檢查一次 torch 沒有被換掉
+```
+
+- [ ] 裝完 torch 版本沒有變、CUDA 仍可用。**如果被換掉**：重做 3.1，再用 `pip install -e ".[...]" --no-deps` 之後手動補缺的套件
+- [ ] **【未驗證】** `torchcodec` 在 aarch64 要 0.11 以上；如果裝不起來或讀影片失敗，先記下錯誤訊息（錄資料不用它，訓練資料集讀取才需要）
+- [ ] **【未驗證】** `rustypot` 在 aarch64 有沒有預編譯的 wheel；沒有的話 pip 會用 Rust 編譯，需要先 `curl https://sh.rustup.rs -sSf | sh`
+
+### 3.3 確認力估計環境
+
+```bash
+python -c "import pinocchio, pinocchio.casadi, casadi; print(pinocchio.__version__, casadi.__version__)"
+python -m pytest tests/robots/so_follower -q
+```
+
+- [ ] `pinocchio.casadi` import 成功
+- [ ] so_follower 測試全部通過（Mac 上的結果見 §11）
+
+## 4. Hugging Face 登入與 GR00T 權限
+
+```bash
+hf auth login --force
+hf auth whoami                 # 要印出你的帳號
+```
+
+- [ ] 到 https://huggingface.co/nvidia/Cosmos-Reason2-2B 接受授權條款。每個 GR00T N1.7 模型都會載入它，沒有權限會出現 401（CLI 可能顯示成 "not found"）。NVIDIA 的教學說這是自動核准。
+- [ ] 確認下載得到：
+  ```bash
+  hf download nvidia/Cosmos-Reason2-2B --repo-type model --include "config.json"
+  hf download nvidia/GR00T-N1.7-3B --include "config.json"
+  ```
+
+## 5. 離線檢查：新環境的力估計和 E032 一致
+
+不用接手臂。用 repo 裡的 E032 資料重跑分析，數字要和 journal 一樣：
+
+```bash
+python scripts/hpi_weigh_while_moving.py \
+  --dataset_repo_id local/weigh_test2 --dataset_root experiments/e032/datasets/weigh_test2 \
+  --holding_gripper_range 25 40 --true_mass_g 123.5
+```
+
+- [ ] 輸出 5 次夾取、中位數 287 g（E032：287 g，222–325 g）
+- [ ] 不一樣的話**先停下來**，代表新版套件改變了讀資料的方式，不要往下做
+
+## 6. 接上手臂：遙控 + Rerun
+
+```bash
+lerobot-find-port        # 確認 follower / leader 的 port
+lerobot-teleoperate \
+  --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=orange_robot \
+  --teleop.type=so101_leader --teleop.port=/dev/ttyACM1 --teleop.id=<leader id> \
+  --enable_torque_estimator=true --estimation_method=ekf --use_static_gate=false \
+  --display_data=true
+```
+
+- [ ] 啟動 log 有 `EKF backend initialized`，沒有 `falling back to LPF`
+- [ ] 沒有被要求重新校正（校正檔共用；如果被要求，代表找不到 `orange_robot.json`，先停下來確認路徑，不要直接重新校正）
+- [ ] Rerun 右邊有「Contact」和「Joints」兩個分頁；Joints 頁每個關節有 tau_ext、tau_motor 等曲線
+- [ ] 夾一個東西上下移動，`tcp/wrench/fz` 有明顯變化（和 E032 一樣）
+- [ ] 控制迴圈的速度：終端機的 `Teleop loop time` 和結束時的 timer 摘要。每一步要讀 4 個暫存器（位置、電流、負載、速度），新版的 `rustypot` 可能比舊版快或慢，記下來
+
+## 7. 秤重 A 階段：E033 校正實驗（不需要模型）
+
+### 7.1 準備
+- [ ] 一樣的有蓋容器 2–3 個，料理秤
+- [ ] 配重：0（空夾爪）、約 50、100、150、200、300 g。**裝滿**或用沙、鋼珠，避免水晃動
+- [ ] 重量先控制在 300 g 以內（E025：夾爪馬達曾經過載）
+
+### 7.2 存秤重姿勢（一次就好）
+
+```bash
+python scripts/hpi_weigh_routine.py set_pose \
+  --robot_port /dev/ttyACM0 --robot_id orange_robot --pose_file weigh_pose_orange_robot.json
+```
+力矩會關掉，用手扶著手臂到秤重姿勢（夾爪前方、上方至少 10 cm 空間），按 Enter。
+
+### 7.3 第一次空跑（慢、短行程）
+
+```bash
+python scripts/hpi_weigh_routine.py measure \
+  --robot_port /dev/ttyACM0 --robot_id orange_robot --pose_file weigh_pose_orange_robot.json \
+  --session dryrun --label empty --stroke_height_m 0.04 --stroke_duration_s 2.0
+```
+- [ ] 動作方向正確（往上抬、再放下），沒有撞到東西
+- [ ] log 有 `Estimator: EKF, static gate False`
+- [ ] 沒問題再用預設行程 10 cm 跑一次
+
+### 7.4 E033 正式量測
+
+每個 session 先量 `empty`，再量 `baseline`（建議用 123.5 g 那個物品）5 次，然後各重量各 5 次，**順序打亂**（E028 發熱）。每 10 次左右再量一次 `empty`。
+
+```bash
+S=e033_$(date +%Y%m%d)
+python scripts/hpi_weigh_routine.py measure ... --session $S --label empty
+python scripts/hpi_weigh_routine.py measure ... --session $S --label baseline --true_mass_g 123.5   # x5
+python scripts/hpi_weigh_routine.py measure ... --session $S --label m200 --true_mass_g 200.0       # 各重量 x5，順序打亂
+```
+（`...` = `--robot_port /dev/ttyACM0 --robot_id orange_robot --pose_file weigh_pose_orange_robot.json`）
+
+- [ ] 結果在 `outputs/weigh_routine/$S/`：每次一個資料夾（frames.csv、strokes.csv、config.json），加上 `summary.csv`
+- [ ] 每次量測記下開始時間；能的話記馬達溫度
+- [ ] 分析（可以把 `summary.csv` 給我）：
+  - `delta_fz_slef_up` 和 `delta_fz_up` 對真實重量是不是線性
+  - 每個重量 5 次的標準差
+  - 兩個重量分得開所需的最小差距
+- [ ] 決定分類用哪個特徵、標準重量和門檻，寫進 journal E033
+
+### 7.5 A 階段通過條件（TODO_weight_sorting.md）
+- [ ] 基準 123.5 g 和約 250 g 的物品，各 5 次都分類正確，而且分布不重疊
+
+## 8. 錄 GR00T 示範資料（A 階段通過後）
+
+詳細設計見 `TODO_weight_sorting.md` B 階段。重點：
+- 兩種 episode 分開錄：
+  - 「Pick up the object」：從起始姿勢到夾起、抬高為止
+  - 「Place the object in the left bin」／「... right bin」：**從秤重姿勢開始**（錄之前先用程式移到秤重姿勢）
+- 錄的時候開力估計，資料集裡會有力的欄位；V0 訓練用不到，但之後 V4 要用，所以照樣存
+
+```bash
+lerobot-record \
+  --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=orange_robot \
+  --robot.cameras="{ front: {type: opencv, index_or_path: /dev/video0, width: 640, height: 480, fps: 30, fourcc: MJPG}, wrist: {type: opencv, index_or_path: /dev/video2, width: 640, height: 480, fps: 30, fourcc: MJPG} }" \
+  --teleop.type=so101_leader --teleop.port=/dev/ttyACM1 --teleop.id=<leader id> \
+  --enable_torque_estimator=true --estimation_method=ekf --use_static_gate=false \
+  --dataset.repo_id=<hf 帳號>/weight_sort_pick --dataset.root=~/datasets/weight_sort/pick \
+  --dataset.single_task="Pick up the object" \
+  --dataset.num_episodes=<條數> --dataset.episode_time_s=<秒> --dataset.reset_time_s=<秒> \
+  --dataset.streaming_encoding=true --dataset.encoder_threads=2 \
+  --dataset.push_to_hub=false --display_data=true
+```
+- [ ] 相機的 `index_or_path` 用 `lerobot-find-cameras opencv` 確認
+- [ ] `--use_static_gate` 錄資料和部署要一樣（E032）
+- [ ] 條數、每條秒數：開始前決定（未定）
+- [ ] 資料送到 Brev 的方式：未定（Hugging Face 私人 repo 或 rsync）
+
+## 9. 在 Brev 訓練 N1.7（V0）
+
+在 Brev 上做，不在 Thor。Docker 檔案還沒寫。參數照官方文件 `docs/source/groot.mdx`（N1.7 用相對動作、bf16）：
+
+```bash
+lerobot-train \
+  --policy.type=groot --policy.base_model_path=nvidia/GR00T-N1.7-3B --policy.embodiment_tag=new_embodiment \
+  --policy.chunk_size=16 --policy.n_action_steps=16 \
+  --policy.use_relative_actions=true --policy.relative_exclude_joints='["gripper"]' \
+  --policy.use_bf16=true --steps=20000 --batch_size=64 \
+  --dataset.repo_id=<資料集> --output_dir=<輸出資料夾>
+```
+- [ ] 先用一小段資料跑幾百步，確認能載入、能訓練，再跑完整的
+- [ ] 訓練完把整個 checkpoint 資料夾（`pretrained_model/`）複製到 Thor
+
+## 10. 在 Thor 跑 N1.7 推論
+
+指令來自官方 `docs/source/groot.mdx`。N1.7 用相對動作，要用 `--inference.type=rtc`：
+
+```bash
+lerobot-rollout \
+  --strategy.type=base \
+  --policy.path=<checkpoint 資料夾或 HF repo> \
+  --policy.base_model_path=nvidia/GR00T-N1.7-3B \
+  --policy.n_action_steps=8 \
+  --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=orange_robot \
+  --robot.cameras="<和錄資料時一模一樣>" \
+  --task="Pick up the object" \
+  --duration=60 --device=cuda --display_data=true \
+  --inference.type=rtc --inference.rtc.enabled=True \
+  --inference.rtc.execution_horizon=8 --inference.queue_threshold=0
+```
+- [ ] 第一次先用第 9 步的試訓練 checkpoint，只確認能載入、會動、速度多少
+- [ ] **【未驗證】** 推論速度。NVIDIA 用 Isaac-GR00T（不是 LeRobot）在 Thor 上量到 PyTorch 原生約 8 Hz（126 ms）；LeRobot 的數字要自己量
+- [ ] `--inference.queue_threshold` 不要超過 5（官方文件）
+- [ ] 中途換指令（夾起 → 秤重 → 放左／右）`lerobot-rollout` 做不到，要另外寫流程控制腳本（還沒寫）
+
+## 11. 這個 branch 在 Mac 上已驗證的項目（2026-12-01）
+
+環境：conda-forge pinocchio 3.9.0 + casadi 3.7.2，torch 2.15.0（pip），`pip install -e ".[hardware,feetech,viz,dataset,test]"`，macOS arm64。
+
+| 項目 | 結果 |
+|---|---|
+| 力估計數值和合併前一致 | E032 `weigh_test2` 前 1500 幀，EKF τ_ext 和 TCP wrench：舊程式（`groot-n1.5` + 舊環境）和新程式的最大差異 **0.0** |
+| E032 分析重跑 | 5 次夾取、中位數 287 g，和 journal 相同 |
+| 秤重腳本 | 假機器人 + 真的 EKF 跑完 empty → baseline ×2 → 物品，輸出和分類正常 |
+| 我們新增的模組和改過的 CLI | 36 個模組全部 import 成功 |
+| `tests/robots`（含我們的 so_follower 和秤重測試） | 346 passed |
+| `tests/processor` | 506 passed |
+| `tests/motors` | 115 passed |
+| `tests/scripts` | 91 passed |
+| record / teleoperate / rollout / 校正檔相關 | 142 passed |
+| `tests/teleoperators` | 5 passed |
+| `tests/utils` | 254 passed、1 failed：`test_rotation` 要求和 scipy 逐位元相同，conda-forge 的 scipy 差 1e-16（環境差異，合併沒動到這部分）。`test_replay_buffer.py` 在 Mac 的 MPS 上卡住，沒跑完 |
+| `tests/cameras` | 32 failed：測試圖片是 Git LFS 指標檔，這台 Mac 沒有 `git lfs pull` |
+
+**沒有驗證**：GR00T N1.7 的載入、訓練、推論（Mac 沒有 CUDA，也沒裝 `groot` extra）；任何實機動作。
+
+## 12. 還沒決定的事
+
+- Brev 用的訓練 Dockerfile
+- 資料送到 Brev 的方式
+- 示範資料的條數、每條長度
+- 流程控制腳本（夾起 → 秤重 → 放置）

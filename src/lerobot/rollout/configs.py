@@ -349,6 +349,17 @@ class RolloutConfig:
     # leave the robot in its final achieved pose at shutdown.
     return_to_initial_position: bool = True
 
+    # Flat-state variant for HPI eval (T5).  When set to V1/V2/V3/V4 the
+    # VariantObsProcessorStep is appended to the observation pipeline and
+    # assembles ``observation.state`` with the LPF cutoffs below to match training.
+    # V0 = position-only baseline (no extra step needed).
+    variant: str = "V0"
+    # LPF cutoffs (Hz) used by VariantObsProcessorStep. Must match the builder that
+    # produced the training dataset; defaults match hpi_build_wiping_variants.py.
+    variant_velocity_cutoff_hz: float = 8.0
+    variant_acceleration_cutoff_hz: float = 8.0
+    variant_current_cutoff_hz: float = 5.0
+
     # Torch compile
     use_torch_compile: bool = False
     torch_compile_backend: str = "inductor"

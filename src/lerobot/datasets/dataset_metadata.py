@@ -396,12 +396,12 @@ class LeRobotDatasetMetadata:
     @property
     def image_keys(self) -> list[str]:
         """Keys to access visual modalities stored as images."""
-        return [key for key, ft in self.features.items() if ft["dtype"] == "image"]
+        return [key for key, ft in self.features.items() if isinstance(ft, dict) and ft.get("dtype") == "image"]
 
     @property
     def video_keys(self) -> list[str]:
         """Keys to access visual modalities stored as videos."""
-        return [key for key, ft in self.features.items() if ft["dtype"] == "video"]
+        return [key for key, ft in self.features.items() if isinstance(ft, dict) and ft.get("dtype") == "video"]
 
     @property
     def depth_keys(self) -> list[str]:
@@ -445,7 +445,7 @@ class LeRobotDatasetMetadata:
     @property
     def camera_keys(self) -> list[str]:
         """Keys to access visual modalities (regardless of their storage method)."""
-        return [key for key, ft in self.features.items() if ft["dtype"] in ["video", "image"]]
+        return [key for key, ft in self.features.items() if isinstance(ft, dict) and ft.get("dtype") in ["video", "image"]]
 
     @property
     def has_language_columns(self) -> bool:

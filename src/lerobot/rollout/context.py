@@ -579,6 +579,35 @@ def build_rollout_context(
         }
         action_features_hw = _align_to_checkpoint_order(action_features_hw, checkpoint_order, what="action")
 
+        # Flat-state variant (V1/V2/V3/V4): assemble observation.state with the same LPF as the
+        # offline builder, so the deployed state matches the training layout. V0 (position only)
+        # needs no extra step: the default feature assembly builds the 6-D state from ``.pos``.
+        if cfg.variant != "V0":
+            from lerobot.robots.so_follower.dynamics.variant_obs_processor import VariantObsProcessorStep
+
+            robot_id = getattr(robot, "id", None) or getattr(cfg.robot, "id", None) or ""
+            processors.robot_observation_processor.steps = list(
+                processors.robot_observation_processor.steps
+            ) + [
+                VariantObsProcessorStep(
+                    variant=cfg.variant,
+                    robot_id=robot_id,
+                    robot_type=cfg.robot.type if cfg.robot else "so101_follower",
+                    sample_hz=cfg.fps,
+                    velocity_filter_cutoff_hz=cfg.variant_velocity_cutoff_hz,
+                    acceleration_filter_cutoff_hz=cfg.variant_acceleration_cutoff_hz,
+                    current_filter_cutoff_hz=cfg.variant_current_cutoff_hz,
+                )
+            ]
+            logger.info(
+                "Variant obs processor appended: variant=%s robot_id=%s LPF vel/acc/cur=%.1f/%.1f/%.1f Hz",
+                cfg.variant,
+                robot_id,
+                cfg.variant_velocity_cutoff_hz,
+                cfg.variant_acceleration_cutoff_hz,
+                cfg.variant_current_cutoff_hz,
+            )
+
         dataset_features = _aggregate_rollout_features(
             processors,
             action_features_hw,

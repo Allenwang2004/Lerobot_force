@@ -43,6 +43,10 @@ class NormalizationMode(str, Enum):
 class PolicyFeature:
     type: FeatureType
     shape: tuple[int, ...]
+    # When set, the feature is emitted as a named vector column in the dataset
+    # (separate from observation.state) so delta_timestamps can window it.
+    # Each entry is the obs-dict key for the corresponding vector component.
+    names: list[str] | None = None
 
 
 class RTCAttentionSchedule(str, Enum):

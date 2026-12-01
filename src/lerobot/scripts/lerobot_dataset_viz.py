@@ -87,7 +87,84 @@ import tqdm
 from lerobot.configs import DEPTH_MILLIMETER_UNIT
 from lerobot.datasets import LeRobotDataset
 from lerobot.utils.constants import ACTION, DONE, OBS_STATE, REWARD, SUCCESS, TASK
+from lerobot.utils.rerun_visualization import send_so_arm_blueprint
 from lerobot.utils.utils import init_logging
+
+_SO_MOTOR_NAMES = [
+    "shoulder_pan", "shoulder_lift", "elbow_flex",
+    "wrist_flex", "wrist_roll", "gripper",
+]
+
+_SUFFIX_TO_RERUN: dict[str, str] = {
+    # raw
+    "pos":                    "raw/pos",
+    "vel_hw":                 "raw/vel_hw",
+    "current_raw":            "raw/current",
+    "load_raw":               "raw/load",
+    "current_raw_signed":     "raw/current_signed",
+    # filtered
+    "filtered/vel_rad":       "filtered/vel_rad",
+    "filtered/current":       "filtered/current",
+    # estimated
+    "estimated/tau_ext":      "estimated/tau_ext",
+    # model
+    "model/tau_motor":        "model/tau_motor",
+    "model/tau_gravity":      "model/tau_gravity",
+    "model/tau_friction":     "model/tau_friction",
+    "model/tau_coriolis":     "model/tau_coriolis",
+    "model/tau_inertial":     "model/tau_inertial",
+    "model/tau_model":        "model/tau_model",
+    # legacy — kept for backwards-compat with older datasets
+    "vel_rad":                "filtered/vel_rad",
+    "current_raw_signed_lp":  "filtered/current",
+    "torque_estimated":       "estimated/tau_ext",
+    "torque_motor_signed":    "model/tau_motor",
+    "torque_gravity":         "model/tau_gravity",
+    "torque_friction":        "model/tau_friction",
+    "torque_coriolis":        "model/tau_coriolis",
+    "torque_inertial":        "model/tau_inertial",
+    "torque_model":           "model/tau_model",
+}
+
+# Signals that don't follow the {motor}.{suffix} pattern — matched by full key name.
+_EXTRA_SIGNAL_ROUTING: dict[str, str] = {
+    "tcp/wrench/fx":       "tcp/wrench/fx",
+    "tcp/wrench/fy":       "tcp/wrench/fy",
+    "tcp/wrench/fz":       "tcp/wrench/fz",
+    "tcp/wrench/tx":       "tcp/wrench/tx",
+    "tcp/wrench/ty":       "tcp/wrench/ty",
+    "tcp/wrench/tz":       "tcp/wrench/tz",
+    "hpi/gripper/tau_ext": "hpi/gripper/tau_ext",
+    "hpi/gripper/q":       "hpi/gripper/q",
+    "hpi/gripper/dq":      "hpi/gripper/dq",
+}
+
+
+def _build_extra_routing(state_names: list[str]) -> list[tuple[int, str]]:
+    """Return (col_index, rerun_path) for tcp/wrench and hpi/gripper signals."""
+    routing = []
+    for idx, name in enumerate(state_names):
+        rr_path = _EXTRA_SIGNAL_ROUTING.get(name)
+        if rr_path is not None:
+            routing.append((idx, rr_path))
+    return routing
+
+
+def _build_so_routing(state_names: list[str]) -> list[tuple[int, str]]:
+    """Return (col_index, rerun_path) for each recognised SO motor signal."""
+    motor_set = set(_SO_MOTOR_NAMES)
+    routing = []
+    for idx, name in enumerate(state_names):
+        parts = name.split(".", 1)
+        if len(parts) != 2:
+            continue
+        motor, suffix = parts
+        if motor not in motor_set:
+            continue
+        sub = _SUFFIX_TO_RERUN.get(suffix)
+        if sub is not None:
+            routing.append((idx, f"joint/{motor}/{sub}"))
+    return routing
 
 logger = logging.getLogger(__name__)
 
@@ -254,6 +331,19 @@ def visualize_dataset(
         hi = stats["q99"] if "q99" in stats else stats["max"]
         depth_ranges[key] = (float(np.asarray(lo).item()), float(np.asarray(hi).item()))
 
+    action_names = dataset.meta.names.get(ACTION) or []
+    raw_state_names = dataset.meta.names.get(OBS_STATE) or []
+    state_names: list[str] = list(raw_state_names) if isinstance(raw_state_names, list) else []
+
+    # Build SO arm joint routing if this dataset contains SO motor features.
+    so_routing = _build_so_routing(state_names)
+    extra_routing = _build_extra_routing(state_names)
+    all_routed_indices = {idx for idx, _ in so_routing} | {idx for idx, _ in extra_routing}
+    cam_names = [k.replace("observation.images.", "") for k in dataset.meta.camera_keys]
+    if so_routing or extra_routing:
+        motor_names = [m for m in _SO_MOTOR_NAMES if any(m in path for _, path in so_routing)]
+        send_so_arm_blueprint(motor_names=motor_names or None, camera_names=cam_names or None)
+
     first_index = None
     prev_task = None
     for batch in tqdm.tqdm(dataloader, total=len(dataloader)):
@@ -265,7 +355,8 @@ def visualize_dataset(
             rr.set_time("frame_index", sequence=batch["index"][i].item() - first_index)
             rr.set_time("timestamp", timestamp=batch["timestamp"][i].item())
 
-            # display each camera image (or depth map)
+            # display each camera image (or depth map). With the SO-arm layout, colour images are
+            # logged under observation.{cam} to match its view origins.
             for key in dataset.meta.camera_keys:
                 if key in dataset.meta.depth_keys:
                     depth = to_hwc_float32_numpy(batch[key][i])
@@ -279,15 +370,38 @@ def visualize_dataset(
                 else:
                     img = to_hwc_uint8_numpy(batch[key][i])
                     img_entity = rr.Image(img).compress() if display_compressed_images else rr.Image(img)
-                    rr.log(key, entity=img_entity)
+                    entity = (
+                        f"observation.{key.replace('observation.images.', '')}"
+                        if (so_routing or extra_routing)
+                        else key
+                    )
+                    rr.log(entity, entity=img_entity)
 
             # display the action space (e.g. actuators command)
             if ACTION in batch:
-                rr.log(ACTION, rr.Scalars(batch[ACTION][i].numpy()))
+                if so_routing or extra_routing:
+                    for dim_idx, val in enumerate(batch[ACTION][i]):
+                        dim_name = action_names[dim_idx] if dim_idx < len(action_names) else str(dim_idx)
+                        rr.log(f"{ACTION}/{dim_name}", rr.Scalars(val.item()))
+                else:
+                    rr.log(ACTION, rr.Scalars(batch[ACTION][i].numpy()))
 
-            # display the observed state space (e.g. agent position in joint space)
+            # display observed state — SO motor signals go to joint/{motor}/... hierarchy;
+            # tcp/wrench and hpi/gripper go to their canonical paths;
+            # any remaining features fall back to the flat state/ namespace.
             if OBS_STATE in batch:
-                rr.log("state", rr.Scalars(batch[OBS_STATE][i].numpy()))
+                if so_routing or extra_routing:
+                    state_vec = batch[OBS_STATE][i]
+                    for col_idx, rerun_path in so_routing:
+                        rr.log(rerun_path, rr.Scalars(float(state_vec[col_idx])))
+                    for col_idx, rerun_path in extra_routing:
+                        rr.log(rerun_path, rr.Scalars(float(state_vec[col_idx])))
+                    for dim_idx, val in enumerate(state_vec):
+                        if dim_idx not in all_routed_indices:
+                            dim_name = state_names[dim_idx] if dim_idx < len(state_names) else str(dim_idx)
+                            rr.log(f"state/{dim_name}", rr.Scalars(val.item()))
+                else:
+                    rr.log("state", rr.Scalars(batch[OBS_STATE][i].numpy()))
 
             if DONE in batch:
                 rr.log(DONE, rr.Scalars(batch[DONE][i].item()))
@@ -463,7 +577,7 @@ def main():
 
     kwargs = vars(args)
     repo_id = kwargs.pop("repo_id")
-    root = kwargs.pop("root")
+    root = Path(kwargs.pop("root")).expanduser().resolve() if kwargs.get("root") else None
     tolerance_s = kwargs.pop("tolerance_s")
 
     init_logging()

@@ -405,6 +405,7 @@ all = [
 [project.scripts]
 lerobot-build-mp4-sidecar="lerobot.scripts.lerobot_build_mp4_sidecar:main"
 lerobot-calibrate="lerobot.scripts.lerobot_calibrate:main"
+lerobot-calibrate-so-dynamics="lerobot.scripts.calibrate_so_dynamics:main"
 lerobot-find-cameras="lerobot.scripts.lerobot_find_cameras:main"
 lerobot-find-port="lerobot.scripts.lerobot_find_port:main"
 lerobot-record="lerobot.scripts.lerobot_record:main"
@@ -413,10 +414,15 @@ lerobot-setup-motors="lerobot.scripts.lerobot_setup_motors:main"
 lerobot-teleoperate="lerobot.scripts.lerobot_teleoperate:main"
 lerobot-convert-dcp="lerobot.scripts.lerobot_convert_dcp:main"
 lerobot-env-server="lerobot.scripts.lerobot_env_server:main"
+lerobot-record-motor-bus="lerobot.scripts.record_motor_bus:main"
+lerobot-replay-motor-bus="lerobot.scripts.replay_motor_bus:main"
+lerobot-replay-motor-bus-episode="lerobot.scripts.replay_motor_bus_episode:main"
+lerobot-benchmark-estimators="lerobot.scripts.benchmark_estimators:main"
 lerobot-eval="lerobot.scripts.lerobot_eval:main"
 lerobot-train="lerobot.scripts.lerobot_train:main"
 lerobot-train-tokenizer="lerobot.scripts.lerobot_train_tokenizer:main"
 lerobot-dataset-viz="lerobot.scripts.lerobot_dataset_viz:main"
+lerobot-aggregate-datasets="lerobot.scripts.aggregate_datasets:main"
 lerobot-info="lerobot.scripts.lerobot_info:main"
 lerobot-find-joint-limits="lerobot.scripts.lerobot_find_joint_limits:main"
 lerobot-imgtransform-viz="lerobot.scripts.lerobot_imgtransform_viz:main"
@@ -596,6 +602,7 @@ exclude = ["src/lerobot/policies/molmoact2/molmoact2_hf_model"]
 markers = [
     "multigpu: distributed tests needing 2-4 GPUs (CI: docker_publish.yml lane)",
     "multigpu_heavy: 8-GPU sweeps and soak tests; never run in CI",
+    "stress: long-running throughput / performance tests (skip with -m 'not stress')",
 ]
 
 [tool.mypy]

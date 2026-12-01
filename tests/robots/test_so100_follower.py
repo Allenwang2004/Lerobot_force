@@ -92,7 +92,10 @@ def test_get_observation(follower):
     follower.connect()
     obs = follower.get_observation()
 
-    expected_keys = {f"{m}.pos" for m in follower.bus.motors}
+    # Besides positions, the follower reports the raw telemetry the torque estimator needs.
+    expected_keys = {
+        f"{m}.{signal}" for m in follower.bus.motors for signal in ("pos", "current_raw", "load_raw", "vel_hw")
+    }
     assert set(obs.keys()) == expected_keys
 
     for idx, motor in enumerate(follower.bus.motors, 1):
@@ -119,7 +122,10 @@ def test_get_observation_uses_read_retries(follower):
     follower.connect()
     follower.get_observation()
 
-    follower.bus.sync_read.assert_called_once_with("Present_Position", num_retry=7)
+    # Position plus the three telemetry registers of the torque estimator, all with the retry count.
+    calls = follower.bus.sync_read.call_args_list
+    assert [c.args[0] for c in calls] == ["Present_Position", "Present_Current", "Present_Load", "Present_Velocity"]
+    assert all(c.kwargs == {"num_retry": 7} for c in calls)
 
 
 def test_send_action_uses_read_retries(follower):

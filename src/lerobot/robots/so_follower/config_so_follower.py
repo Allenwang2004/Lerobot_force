@@ -54,11 +54,16 @@ class SOFollowerConfig:
 
 
 @RobotConfig.register_subclass("so101_follower")
-@RobotConfig.register_subclass("so100_follower")
 @dataclass
 class SOFollowerRobotConfig(RobotConfig, SOFollowerConfig):
     pass
 
 
-SO100FollowerConfig = SOFollowerRobotConfig
+@RobotConfig.register_subclass("so100_follower")
+@dataclass
+class SO100FollowerRobotConfig(SOFollowerRobotConfig):
+    pass
+
+
+SO100FollowerConfig = SO100FollowerRobotConfig
 SO101FollowerConfig = SOFollowerRobotConfig

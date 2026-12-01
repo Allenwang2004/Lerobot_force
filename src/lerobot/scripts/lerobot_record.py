@@ -92,6 +92,7 @@ lerobot-record \\
 import logging
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from pprint import pformat
 
 from lerobot.cameras import CameraConfig  # noqa: F401
@@ -135,6 +136,10 @@ from lerobot.robots import (  # noqa: F401
     unitree_g1 as unitree_g1_robot,
     yam_follower,
 )
+from lerobot.robots.so_follower.dynamics.torque_estimator_processor import (
+    get_so_motor_names,
+    make_so_torque_pipeline_steps,
+)
 from lerobot.robots.utils import check_control_rate, episode_ended, start_episode
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
@@ -160,6 +165,7 @@ from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.keyboard_input import init_keyboard_listener
+from lerobot.utils.rerun_visualization import log_motor_signals_to_rerun, send_so_arm_blueprint
 from lerobot.utils.utils import (
     init_logging,
     log_say,
@@ -169,6 +175,29 @@ from lerobot.utils.visualization_utils import (
     log_visualization_data,
     shutdown_visualization,
 )
+
+
+def _resolve_dataset_create_root(dataset_root: str | Path | None) -> Path | None:
+    """Use a fresh local root when the requested create-only root already exists.
+
+    Always returns an expanded, absolute Path so that subsequent mkdir() and
+    parquet write calls agree on the same filesystem location regardless of
+    whether the caller passed a tilde path (``~/...``) or a relative path.
+    """
+    if dataset_root is None:
+        return None
+
+    root_path = Path(dataset_root).expanduser().resolve()
+    if not root_path.exists():
+        return root_path
+
+    fallback_root = root_path.parent / f"{root_path.name}_recording_{time.strftime('%Y%m%d_%H%M%S')}"
+    logging.warning(
+        "Dataset root %s already exists; creating a new dataset at %s instead",
+        root_path,
+        fallback_root,
+    )
+    return fallback_root
 
 
 @dataclass
@@ -192,6 +221,26 @@ class RecordConfig:
     play_sounds: bool = True
     # Resume recording on an existing dataset.
     resume: bool = False
+    # Enable physics-informed torque estimation (adds torque channels to dataset).
+    # Robot ID and type are used to auto-load friction calibration.
+    enable_torque_estimator: bool = True
+    # Estimator backend: "ekf" (default; requires CasADi — auto-falls back to "lpf"
+    # with numerical differentiation when CasADi is not installed) or "lpf".
+    estimation_method: str = "ekf"
+    # Sign applied to the gripper-frame fz to get tcp/press_force (N). +1 means
+    # pushing the tool along its +z (wrist -> tip) reads positive; flip if not.
+    press_axis_sign: float = 1.0
+    # Live contact detection on tcp/press_force (shown in Rerun, saved as contact/*).
+    # Off when None. off threshold defaults to half of on. The offset is re-zeroed
+    # from the first 0.3 s, so keep the arm still in free space at start-up.
+    contact_on_threshold_n: float | None = None
+    contact_off_threshold_n: float | None = None
+    # Static-friction gate of the torque estimator. None = auto (ON unless the friction
+    # calibration has an identifiable load coefficient kappa). At standstill the gate
+    # absorbs joint torque up to the breakaway friction, which hides small payloads;
+    # set false to see static loads (e.g. weighing) at the cost of a friction offset.
+    # Use the same setting at record and deploy time.
+    use_static_gate: bool | None = None
 
     def __post_init__(self):
         if self.teleop is None:
@@ -250,6 +299,7 @@ def record_loop(
     display_mode: str = "rerun",
     display_compressed_images: bool = False,
     timer: CycleTimer | None = None,
+    motor_names: list[str] | None = None,
 ) -> None:
     """Drive the robot from the teleoperator at *fps*, optionally recording each frame.
 
@@ -374,12 +424,24 @@ def record_loop(
 
         if display_data:
             with timer.section("telemetry"):
-                log_visualization_data(
-                    display_mode,
-                    observation=obs_processed,
-                    action=action_values,
-                    compress_images=display_compressed_images,
-                )
+                if motor_names and display_mode == "rerun":
+                    # Cameras through the generic logger; motor signals through the
+                    # organized joint/{motor}/... hierarchy of the SO-arm layout.
+                    img_obs = {k: v for k, v in obs_processed.items() if getattr(v, "ndim", 0) >= 2}
+                    log_visualization_data(
+                        display_mode,
+                        observation=img_obs,
+                        action=action_values,
+                        compress_images=display_compressed_images,
+                    )
+                    log_motor_signals_to_rerun(obs_processed, motor_names)
+                else:
+                    log_visualization_data(
+                        display_mode,
+                        observation=obs_processed,
+                        action=action_values,
+                        compress_images=display_compressed_images,
+                    )
 
         # End the recorded episode when the sim robot's episode ends (success, failure or step limit).
         if dataset is not None and episode_ended(robot):
@@ -424,6 +486,25 @@ def record(
         robot_action_processor = robot_action_processor or _r
         robot_observation_processor = robot_observation_processor or _o
 
+    active_motor_names: list[str] = []
+    if cfg.enable_torque_estimator:
+        motor_names = get_so_motor_names(robot)
+        if motor_names:
+            robot_observation_processor.steps = list(robot_observation_processor.steps) + make_so_torque_pipeline_steps(
+                motor_names,
+                cfg.robot.type,
+                robot.id,
+                estimation_method=cfg.estimation_method,
+                press_axis_sign=cfg.press_axis_sign,
+                contact_on_threshold_n=cfg.contact_on_threshold_n,
+                contact_off_threshold_n=cfg.contact_off_threshold_n,
+                use_static_gate=cfg.use_static_gate,
+            )
+            active_motor_names = motor_names
+            logging.info("Torque estimator pipeline enabled for %s", ", ".join(motor_names))
+        else:
+            logging.warning("enable_torque_estimator=true but required SO motor features not found")
+
     dataset_features = combine_feature_dicts(
         aggregate_pipeline_dataset_features(
             pipeline=teleop_action_processor,
@@ -452,7 +533,7 @@ def record(
             num_cameras = len(robot.cameras) if hasattr(robot, "cameras") else 0
             dataset = LeRobotDataset.resume(
                 cfg.dataset.repo_id,
-                root=cfg.dataset.root,
+                root=Path(cfg.dataset.root).expanduser().resolve() if cfg.dataset.root else None,
                 batch_encoding_size=cfg.dataset.video_encoding_batch_size,
                 rgb_encoder=cfg.dataset.rgb_encoder,
                 depth_encoder=cfg.dataset.depth_encoder,
@@ -478,7 +559,7 @@ def record(
             dataset = LeRobotDataset.create(
                 cfg.dataset.repo_id,
                 cfg.dataset.fps,
-                root=cfg.dataset.root,
+                root=_resolve_dataset_create_root(cfg.dataset.root),
                 robot_type=robot.robot_type,
                 features=dataset_features,
                 use_videos=cfg.dataset.video,
@@ -497,6 +578,10 @@ def record(
         if teleop is not None:
             teleop.connect()
         robot.connect()
+
+        if cfg.display_data and cfg.display_mode == "rerun":
+            camera_names = list(getattr(cfg.robot, "cameras", {}).keys())
+            send_so_arm_blueprint(motor_names=active_motor_names or None, camera_names=camera_names or None)
 
         listener, events = init_keyboard_listener()
 
@@ -526,6 +611,7 @@ def record(
                     display_mode=cfg.display_mode,
                     display_compressed_images=display_compressed_images,
                     timer=timer,
+                    motor_names=active_motor_names or None,
                 )
 
                 # Execute a few seconds without recording to give time to manually reset the environment
@@ -548,6 +634,7 @@ def record(
                         display_data=cfg.display_data,
                         display_mode=cfg.display_mode,
                         display_compressed_images=display_compressed_images,
+                        motor_names=active_motor_names or None,
                     )
 
                 if events["rerecord_episode"]:
