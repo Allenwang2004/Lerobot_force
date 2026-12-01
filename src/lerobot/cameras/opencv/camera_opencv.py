@@ -16,10 +16,13 @@
 Provides the OpenCVCamera class for capturing frames from cameras using OpenCV.
 """
 
+import contextlib
+import fcntl
 import logging
 import math
 import os
 import platform
+import struct
 import time
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -45,6 +48,50 @@ from .configuration_opencv import ColorMode, OpenCVCameraConfig
 # When you change the USB port or reboot the computer, the operating system might
 # treat the same cameras as new devices. Thus we select a higher bound to search indices.
 MAX_OPENCV_INDEX = 60
+
+# V4L2 constants for capability checking (Linux only)
+_VIDIOC_QUERYCAP = 0x80685600
+_V4L2_CAP_VIDEO_CAPTURE = 0x00000001
+
+
+def _is_v4l2_capture_device(path: str) -> bool:
+    """Return True only if the V4L2 node at *path* supports video capture.
+
+    USB cameras expose two nodes each: a capture node (even-numbered, e.g.
+    /dev/video0) and a metadata/companion node (odd-numbered, e.g. /dev/video1).
+    Probing the metadata node with OpenCV triggers harmless but noisy ioctl
+    errors (VIDIOC_QBUF bad fd, VIDIOC_G_INPUT ENOTTY). Checking capabilities
+    first avoids handing those nodes to OpenCV entirely.
+    """
+    try:
+        with open(path, "rb") as f:
+            # struct v4l2_capability is 104 bytes; capabilities field is at offset 84
+            buf = b"\x00" * 104
+            result = fcntl.ioctl(f.fileno(), _VIDIOC_QUERYCAP, buf)
+            (capabilities,) = struct.unpack_from("<I", result, 84)
+            return bool(capabilities & _V4L2_CAP_VIDEO_CAPTURE)
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def _suppress_c_stderr():
+    """Redirect C-level fd 2 to /dev/null for the duration of the block.
+
+    Used only during cv2.VideoCapture probe calls in find_cameras() to silence
+    harmless FFMPEG ioctl noise (VIDIOC_QBUF bad-fd, VIDIOC_G_INPUT ENOTTY)
+    that UVC cameras emit when FFMPEG probes unsupported V4L2 input ioctls.
+    """
+    old_fd = os.dup(2)
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull, 2)
+        yield
+    finally:
+        os.dup2(old_fd, 2)
+        os.close(old_fd)
+        os.close(devnull)
+
 
 logger = logging.getLogger(__name__)
 
@@ -240,7 +287,7 @@ class OpenCVCamera(Camera):
         success = self.videocapture.set(cv2.CAP_PROP_FPS, float(self.fps))
         actual_fps = self.videocapture.get(cv2.CAP_PROP_FPS)
         # Use math.isclose for robust float comparison
-        if not success or not math.isclose(self.fps, actual_fps, rel_tol=1e-3):
+        if not math.isclose(self.fps, actual_fps, rel_tol=1e-3):
             raise RuntimeError(f"{self} failed to set fps={self.fps} ({actual_fps=}).")
 
     def _validate_fourcc(self) -> None:
@@ -277,13 +324,13 @@ class OpenCVCamera(Camera):
         height_success = self.videocapture.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.capture_height))
 
         actual_width = int(round(self.videocapture.get(cv2.CAP_PROP_FRAME_WIDTH)))
-        if not width_success or self.capture_width != actual_width:
+        if self.capture_width != actual_width:
             raise RuntimeError(
                 f"{self} failed to set capture_width={self.capture_width} ({actual_width=}, {width_success=})."
             )
 
         actual_height = int(round(self.videocapture.get(cv2.CAP_PROP_FRAME_HEIGHT)))
-        if not height_success or self.capture_height != actual_height:
+        if self.capture_height != actual_height:
             raise RuntimeError(
                 f"{self} failed to set capture_height={self.capture_height} ({actual_height=}, {height_success=})."
             )
@@ -306,13 +353,17 @@ class OpenCVCamera(Camera):
         targets_to_scan: list[str | int]
         if platform.system() == "Linux":
             possible_paths = sorted(Path("/dev").glob("video*"), key=lambda p: p.name)
-            targets_to_scan = [str(p) for p in possible_paths]
+            targets_to_scan = [str(p) for p in possible_paths if _is_v4l2_capture_device(str(p))]
         else:
             targets_to_scan = [int(i) for i in range(MAX_OPENCV_INDEX)]
 
-        for target in targets_to_scan:
-            camera = cv2.VideoCapture(target)
-            if camera.isOpened():
+        with _suppress_c_stderr():
+            for target in targets_to_scan:
+                camera = cv2.VideoCapture(target)
+                if not camera.isOpened():
+                    camera.release()
+                    continue
+
                 default_width = int(camera.get(cv2.CAP_PROP_FRAME_WIDTH))
                 default_height = int(camera.get(cv2.CAP_PROP_FRAME_HEIGHT))
                 default_fps = camera.get(cv2.CAP_PROP_FPS)

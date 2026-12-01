@@ -1,0 +1,34 @@
+name: lerobot
+channels:
+  - conda-forge
+dependencies:
+  # Python — must match the pinocchio/casadi conda-forge builds
+  - python=3.12
+
+  # BLAS — openblas variant keeps all cblas symbols in one library,
+  # avoiding symbol-not-found errors when both conda and system libs are on LD_LIBRARY_PATH
+  - blas=*=openblas
+
+  # Robotics C++ libraries — only reliably available via conda-forge
+  - pinocchio>=3.9,<4.0  # rigid-body kinematics & dynamics (URDF loading, M/G/C matrices)
+  - casadi>=3.7        # symbolic math used by pinocchio.casadi for JIT dynamics
+  - coal-python>=3.0   # collision detection (transitive pinocchio dep, needs explicit pin)
+  - eigenpy>=3.0       # Eigen ↔ Python bindings (transitive pinocchio dep)
+
+  # Scientific computing — used directly by calibration.py and backlash.py
+  - scipy>=1.14
+
+  # Media — ffmpeg is needed by torchcodec / av for video dataset encoding
+  - ffmpeg>=7
+
+  - pip
+  - pip:
+      # Install the project itself as an editable package with all required extras.
+      # Run `conda env create -f environment.yml` from the repo root so that '.' resolves correctly.
+      - "-e .[hardware,feetech,viz,dataset]"
+
+# Ensure the conda env's lib directory is searched first for shared libraries.
+# This is required so that pinocchio, casadi and openblas are found at runtime
+# instead of falling back to mismatched system libraries.
+variables:
+  LD_LIBRARY_PATH: $CONDA_PREFIX/lib

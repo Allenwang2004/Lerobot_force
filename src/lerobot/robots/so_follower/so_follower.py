@@ -64,7 +64,13 @@ class SOFollower(Robot):
 
     @property
     def _motors_ft(self) -> dict[str, type]:
-        return {f"{motor}.pos": float for motor in self.bus.motors}
+        ft: dict[str, type] = {}
+        for motor in self.bus.motors:
+            ft[f"{motor}.pos"] = float
+            ft[f"{motor}.current_raw"] = float
+            ft[f"{motor}.load_raw"] = float
+            ft[f"{motor}.vel_hw"] = float  # hardware velocity in deg/s (Present_Velocity converted)
+        return ft
 
     @property
     def _cameras_ft(self) -> dict[str, tuple]:
@@ -78,7 +84,8 @@ class SOFollower(Robot):
 
     @cached_property
     def action_features(self) -> dict[str, type]:
-        return self._motors_ft
+        # Actions only contain goal positions, not telemetry (current, load)
+        return {f"{motor}.pos": float for motor in self.bus.motors}
 
     @property
     def is_connected(self) -> bool:
@@ -176,10 +183,19 @@ class SOFollower(Robot):
 
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
-        # Read arm position
+        # Read arm state
         start = time.perf_counter()
-        obs_dict = self.bus.sync_read("Present_Position")
-        obs_dict = {f"{motor}.pos": val for motor, val in obs_dict.items()}
+        pos_dict = self.bus.sync_read("Present_Position")
+        current_dict = self.bus.sync_read("Present_Current")
+        load_dict = self.bus.sync_read("Present_Load")
+        vel_hw_dict = self.bus.sync_read("Present_Velocity")
+        obs_dict: RobotObservation = {}
+        for motor, pos in pos_dict.items():
+            obs_dict[f"{motor}.pos"] = pos
+            obs_dict[f"{motor}.current_raw"] = current_dict[motor]
+            obs_dict[f"{motor}.load_raw"] = load_dict[motor]
+            # Present_Velocity: sign-magnitude decoded raw steps/s; 1 step = 360/4095 deg
+            obs_dict[f"{motor}.vel_hw"] = float(vel_hw_dict[motor]) * (360.0 / 4095.0)
         dt_ms = (time.perf_counter() - start) * 1e3
         logger.debug(f"{self} read state: {dt_ms:.1f}ms")
 

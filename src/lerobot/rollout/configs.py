@@ -215,6 +215,25 @@ class RolloutConfig:
     # leave the robot in its final achieved pose at shutdown.
     return_to_initial_position: bool = True
 
+    # SO arm torque estimation + HPI pipeline (mirrors lerobot-record flags).
+    # When True and the robot is an SO follower, appends the LPF estimator
+    # pipeline and HpiWindowBuffer to the observation processor, enabling
+    # closed-loop ACT + HPI evaluation on real hardware.
+    enable_torque_estimator: bool = True
+    # Backend: "lpf" (no CasADi) is the default. EKF requires CasADi (v2).
+    estimation_method: str = "lpf"
+
+    # Flat-state variant for HPI eval (T5).  When set to V1/V2/V3/V4 the
+    # VariantObsProcessorStep is appended to the observation pipeline and
+    # assembles ``observation.state`` with the LPF cutoffs below to match training.
+    # V0 = position-only baseline (no extra step needed).
+    variant: str = "V0"
+    # LPF cutoffs (Hz) used by VariantObsProcessorStep. Must match the builder that
+    # produced the training dataset; defaults match hpi_build_wiping_variants.py.
+    variant_velocity_cutoff_hz: float = 8.0
+    variant_acceleration_cutoff_hz: float = 8.0
+    variant_current_cutoff_hz: float = 5.0
+
     # Torch compile
     use_torch_compile: bool = False
     torch_compile_backend: str = "inductor"

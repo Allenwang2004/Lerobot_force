@@ -59,6 +59,15 @@ def resolve_delta_timestamps(
         if key.startswith(OBS_PREFIX) and cfg.observation_delta_indices is not None:
             delta_timestamps[key] = [i / ds_meta.fps for i in cfg.observation_delta_indices]
 
+    # Allow policy configs to declare per-feature timestamp windows that are not
+    # covered by the coarse observation/action/reward index lists. For example,
+    # ACTConfig.hpi_delta_timestamps returns a dict for the HPI temporal window.
+    extra = getattr(cfg, "hpi_delta_timestamps", None)
+    if extra:
+        for key, ts in extra.items():
+            if key in ds_meta.features:
+                delta_timestamps[key] = ts
+
     if len(delta_timestamps) == 0:
         delta_timestamps = None
 

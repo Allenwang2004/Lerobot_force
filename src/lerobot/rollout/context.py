@@ -268,6 +268,80 @@ def build_rollout_context(
     #             f"{required_teleop_methods}. '{type(teleop).__name__}' is missing: {missing}"
     #         )
 
+    # --- 3.5 HPI torque estimation pipeline --------------------------
+    # Append when the loaded policy requests hpi_enabled and the robot is
+    # an SO follower with the required motor features.  Must run AFTER the
+    # robot is connected (motor names are available) and BEFORE feature
+    # aggregation (step 4) so observation_dataset_features includes
+    # observation.hpi.
+    if getattr(cfg, "enable_torque_estimator", False) and getattr(
+        policy.config, "hpi_enabled", False
+    ):
+        try:
+            from lerobot.robots.so_follower.dynamics.hpi_window_buffer import HpiWindowBuffer
+            from lerobot.robots.so_follower.dynamics.torque_estimator_processor import (
+                get_so_motor_names,
+                make_so_torque_pipeline_steps,
+            )
+
+            motor_names = get_so_motor_names(robot)
+            if motor_names:
+                hpi_window = getattr(policy.config, "hpi_window", 10)
+                hpi_dim = getattr(policy.config, "hpi_dim", 9)
+                hpi_steps = make_so_torque_pipeline_steps(
+                    motor_names,
+                    cfg.robot.type,
+                    getattr(robot, "id", None),
+                    estimation_method=getattr(cfg, "estimation_method", "ekf"),
+                ) + [HpiWindowBuffer(window=hpi_window, dim=hpi_dim)]
+                robot_observation_processor.steps = (
+                    list(robot_observation_processor.steps) + hpi_steps
+                )
+                logger.info(
+                    "HPI torque estimation pipeline appended (%d motors, window=%d)",
+                    len(motor_names), hpi_window,
+                )
+            else:
+                logger.warning(
+                    "hpi_enabled=True but robot has no SO motor features — "
+                    "observation.hpi will be zeros at inference time"
+                )
+        except Exception as _hpi_err:
+            logger.warning("Failed to build HPI pipeline: %s", _hpi_err)
+
+    # --- 3.6 Flat-variant state assembler (T5) -----------------------
+    # For V1/V2/V3/V4: append VariantObsProcessorStep that runs the LPF
+    # and writes observation.state as an ndarray matching the training layout.
+    # V0 (pos-only baseline) works without this step — build_dataset_frame
+    # assembles the 6D state from the .pos feature names automatically.
+    _variant = getattr(cfg, "variant", "V0")
+    if _variant != "V0":
+        try:
+            from lerobot.robots.so_follower.dynamics.variant_obs_processor import (
+                VariantObsProcessorStep,
+            )
+
+            _robot_id = getattr(robot, "id", None) or getattr(cfg.robot, "id", None) or ""
+            _variant_step = VariantObsProcessorStep(
+                variant=_variant,
+                robot_id=_robot_id,
+                robot_type=cfg.robot.type if cfg.robot else "so101_follower",
+                sample_hz=cfg.fps,
+                velocity_filter_cutoff_hz=cfg.variant_velocity_cutoff_hz,
+                acceleration_filter_cutoff_hz=cfg.variant_acceleration_cutoff_hz,
+                current_filter_cutoff_hz=cfg.variant_current_cutoff_hz,
+            )
+            robot_observation_processor.steps = (
+                list(robot_observation_processor.steps) + [_variant_step]
+            )
+            logger.info(
+                "Variant obs processor appended: variant=%s robot_id=%s LPF vel/acc/cur=%.1f/%.1f/%.1f Hz",
+                _variant, _robot_id, cfg.variant_velocity_cutoff_hz,
+                cfg.variant_acceleration_cutoff_hz, cfg.variant_current_cutoff_hz,
+            )
+        except Exception as _ve:
+            logger.warning("Failed to build VariantObsProcessorStep: %s", _ve)
+
     # --- 4. Features + action-key reconciliation ---------------------
     # TODO(Steven):Only ``.pos`` joint features are routed to the policy as state and as the
     # action target; velocity and torque channels (when present) are kept in

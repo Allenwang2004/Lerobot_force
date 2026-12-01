@@ -165,6 +165,7 @@ wandb/
 # Data folders
 data/
 outputs/
+motor_recordings/
 
 # Translations
 *.mo
@@ -174,5 +175,11 @@ outputs/
 .cache/*
 *.stl
 *.urdf
+# The torque estimator loads these at runtime (pinocchio, inertial parameters only; meshes not needed)
+!src/lerobot/robots/so_follower/SOARM101/SO101/*.urdf
 *.xml
 *.part
+
+
+# Small experiment datasets/figures kept in the repo (E032+); LeRobot datasets contain a data/ dir
+!experiments/*/datasets/*/data/

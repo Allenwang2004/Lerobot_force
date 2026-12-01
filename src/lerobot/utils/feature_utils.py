@@ -64,10 +64,21 @@ def hw_to_dataset_features(
         dict: A LeRobot features dictionary.
     """
     features = {}
+
+    # Vector features: PolicyFeature with an explicit names list are emitted as their own
+    # top-level dataset columns (e.g. "observation.hpi") so that delta_timestamps can window
+    # them independently, with per-channel MEAN_STD normalisation.
+    vector_fts = {
+        key: ftype
+        for key, ftype in hw_features.items()
+        if isinstance(ftype, PolicyFeature) and ftype.names is not None
+    }
+
     joint_fts = {
         key: ftype
         for key, ftype in hw_features.items()
-        if ftype is float or (isinstance(ftype, PolicyFeature) and ftype.type != FeatureType.VISUAL)
+        if (ftype is float or (isinstance(ftype, PolicyFeature) and ftype.type != FeatureType.VISUAL))
+        and key not in vector_fts
     }
     cam_fts = {key: shape for key, shape in hw_features.items() if isinstance(shape, tuple)}
 
@@ -83,6 +94,13 @@ def hw_to_dataset_features(
             "dtype": "float32",
             "shape": (len(joint_fts),),
             "names": list(joint_fts),
+        }
+
+    for key, ftype in vector_fts.items():
+        features[f"{prefix}.{key}"] = {
+            "dtype": "float32",
+            "shape": ftype.shape,
+            "names": list(ftype.names),
         }
 
     for key, shape in cam_fts.items():
@@ -118,7 +136,13 @@ def build_dataset_frame(
         if key in DEFAULT_FEATURES or not key.startswith(prefix):
             continue
         elif ft["dtype"] == "float32" and len(ft["shape"]) == 1:
-            frame[key] = np.array([values[name] for name in ft["names"]], dtype=np.float32)
+            # When a window buffer writes a pre-assembled ndarray under the feature
+            # key (e.g. HpiWindowBuffer writes obs["observation.hpi"] as (T, D)),
+            # pass it through directly instead of assembling from scalar names.
+            if key in values and isinstance(values.get(key), np.ndarray):
+                frame[key] = np.asarray(values[key], dtype=np.float32)
+            else:
+                frame[key] = np.array([values[name] for name in ft["names"]], dtype=np.float32)
         elif ft["dtype"] in ["image", "video"]:
             frame[key] = values[key.removeprefix(f"{prefix}.images.")]
 

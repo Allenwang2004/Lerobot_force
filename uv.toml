@@ -1,0 +1,3 @@
+# Prevent uv from auto-managing the virtualenv.
+# This project uses the conda 'lerobot' environment instead of a .venv.
+managed = false

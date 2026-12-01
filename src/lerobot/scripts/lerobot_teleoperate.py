@@ -104,10 +104,14 @@ from lerobot.teleoperators import (  # noqa: F401
     so_leader,
     unitree_g1,
 )
+from lerobot.robots.so_follower.dynamics.torque_estimator_processor import (
+    get_so_motor_names,
+    make_so_torque_pipeline_steps,
+)
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.utils import init_logging, move_cursor_up
-from lerobot.utils.visualization_utils import init_rerun, log_rerun_data, shutdown_rerun
+from lerobot.utils.visualization_utils import init_rerun, log_motor_signals_to_rerun, log_rerun_data, send_so_arm_blueprint, shutdown_rerun
 
 
 @dataclass
@@ -126,6 +130,24 @@ class TeleoperateConfig:
     display_port: int | None = None
     # Whether to  display compressed images in Rerun
     display_compressed_images: bool = False
+    # Enable physics-informed torque estimation via the SO arm dynamics model.
+    # Robot ID and type are used to auto-load friction calibration.
+    enable_torque_estimator: bool = True
+    # Estimator backend: "ekf" (requires CasADi) or "lpf" (no CasADi dependency).
+    estimation_method: str = "ekf"
+    # Sign applied to the gripper-frame fz to get tcp/press_force (N). +1 means
+    # pushing the tool along its +z (wrist -> tip) reads positive; flip if not.
+    press_axis_sign: float = 1.0
+    # Live contact detection on tcp/press_force (shown in Rerun, saved as contact/*).
+    # Off when None. off threshold defaults to half of on. The offset is re-zeroed
+    # from the first 0.3 s, so keep the arm still in free space at start-up.
+    contact_on_threshold_n: float | None = None
+    contact_off_threshold_n: float | None = None
+    # Static-friction gate of the torque estimator. None = auto (ON unless the friction
+    # calibration has an identifiable load coefficient kappa). At standstill the gate
+    # absorbs joint torque up to the breakaway friction, which hides small payloads;
+    # set false to see static loads (e.g. weighing) at the cost of a friction offset.
+    use_static_gate: bool | None = None
 
 
 def teleop_loop(
@@ -138,6 +160,7 @@ def teleop_loop(
     display_data: bool = False,
     duration: float | None = None,
     display_compressed_images: bool = False,
+    motor_names: list[str] | None = None,
 ):
     """
     This function continuously reads actions from a teleoperation device, processes them through optional
@@ -154,6 +177,7 @@ def teleop_loop(
         teleop_action_processor: An optional pipeline to process raw actions from the teleoperator.
         robot_action_processor: An optional pipeline to process actions before they are sent to the robot.
         robot_observation_processor: An optional pipeline to process raw observations from the robot.
+        motor_names: When provided, motor signals are logged under joint/{motor}/... hierarchy in Rerun.
     """
 
     display_len = max(len(key) for key in robot.action_features)
@@ -186,11 +210,14 @@ def teleop_loop(
             # Process robot observation through pipeline
             obs_transition = robot_observation_processor(obs)
 
-            log_rerun_data(
-                observation=obs_transition,
-                action=teleop_action,
-                compress_images=display_compressed_images,
-            )
+            if motor_names:
+                # Log camera images via log_rerun_data; motor signals via the
+                # organized joint/{motor}/... hierarchy to avoid a flat list.
+                img_obs = {k: v for k, v in obs_transition.items() if hasattr(v, "ndim") and v.ndim >= 2}
+                log_rerun_data(observation=img_obs, action=teleop_action, compress_images=display_compressed_images)
+                log_motor_signals_to_rerun(obs_transition, motor_names)
+            else:
+                log_rerun_data(observation=obs_transition, action=teleop_action, compress_images=display_compressed_images)
 
             print("\n" + "-" * (display_len + 10))
             print(f"{'NAME':<{display_len}} | {'NORM':>7}")
@@ -214,7 +241,7 @@ def teleoperate(cfg: TeleoperateConfig):
     init_logging()
     logging.info(pformat(asdict(cfg)))
     if cfg.display_data:
-        init_rerun(session_name="teleoperation", ip=cfg.display_ip, port=cfg.display_port)
+        _fresh_rerun = init_rerun(session_name="teleoperation", ip=cfg.display_ip, port=cfg.display_port)
     display_compressed_images = (
         True
         if (cfg.display_data and cfg.display_ip is not None and cfg.display_port is not None)
@@ -225,8 +252,32 @@ def teleoperate(cfg: TeleoperateConfig):
     robot = make_robot_from_config(cfg.robot)
     teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
 
+    active_motor_names: list[str] = []
+    if cfg.enable_torque_estimator:
+        motor_names = get_so_motor_names(robot)
+        if motor_names:
+            robot_observation_processor.steps = list(robot_observation_processor.steps) + \
+                make_so_torque_pipeline_steps(
+                    motor_names,
+                    cfg.robot.type,
+                    robot.id,
+                    estimation_method=cfg.estimation_method,
+                    press_axis_sign=cfg.press_axis_sign,
+                    contact_on_threshold_n=cfg.contact_on_threshold_n,
+                    contact_off_threshold_n=cfg.contact_off_threshold_n,
+                    use_static_gate=cfg.use_static_gate,
+                )
+            active_motor_names = motor_names
+            logging.info("Torque estimator pipeline enabled for %s", ", ".join(motor_names))
+        else:
+            logging.warning("enable_torque_estimator=true but required SO motor features not found")
+
     teleop.connect()
     robot.connect()
+
+    if cfg.display_data and _fresh_rerun:
+        camera_names = list(getattr(cfg.robot, "cameras", {}).keys())
+        send_so_arm_blueprint(motor_names=active_motor_names or None, camera_names=camera_names or None)
 
     try:
         teleop_loop(
@@ -239,6 +290,7 @@ def teleoperate(cfg: TeleoperateConfig):
             robot_action_processor=robot_action_processor,
             robot_observation_processor=robot_observation_processor,
             display_compressed_images=display_compressed_images,
+            motor_names=active_motor_names,
         )
     except KeyboardInterrupt:
         pass
