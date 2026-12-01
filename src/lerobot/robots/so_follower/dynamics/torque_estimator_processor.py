@@ -359,6 +359,15 @@ class TorqueEstimatorProcessorStep(ObservationProcessorStep):
                     obs_features[f"{motor}.model/{term}"] = PolicyFeature(type=FeatureType.STATE, shape=(1,))
         return features
 
+    def reset(self) -> None:
+        """Restart the estimator from its initial state (filters, EKF covariance, gate memory).
+
+        Call when the observation stream had a gap, e.g. before a weighing run that follows a
+        policy-controlled phase during which this pipeline was not fed.
+        """
+        if self._backend is not None and hasattr(self._backend, "reset"):
+            self._backend.reset()
+
     def observation(self, obs: RobotObservation) -> RobotObservation:
         if not self._initialized or self._backend is None:
             return obs

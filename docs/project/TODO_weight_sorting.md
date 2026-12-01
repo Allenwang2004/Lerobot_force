@@ -66,7 +66,7 @@
 
 - [ ] 在 teleoperate 裡加一個按鍵：按下去 → 暫停遙控 → 執行秤重動作 → 印出結果 → 恢復遙控
 - [ ] **要處理的問題**：秤重結束時 follower 和 leader 的位置不一樣，恢復遙控時 follower 會突然跳到 leader 的位置
-  - [ ] 方案 1：秤重結束後回到秤重起點，並等 leader 對齊（顯示兩者差距）才恢復
+  - [x] 方案 1：秤重結束後回到秤重起點，並等 leader 對齊（顯示兩者差距）才恢復 → 2026-12-01 寫成 `lerobot-record --episode_start_pose_file`（錄放置示範用，見 THOR_TODO §8.2）和 `src/lerobot/robots/so_follower/leader_alignment.py`；teleoperate 的按鍵還沒做，目前不需要
   - [ ] 方案 2：恢復時用內插，慢慢移到 leader 的位置
 - [ ] 秤重結果送到 Rerun（新增一個文字或數值欄位）
 
@@ -78,7 +78,7 @@
 
 ## B 階段預告（A 通過之後）
 
-- 錄示範資料：「Pick up the object」、「Place the object in the left bin」、「Place the object in the right bin」
-- 微調 GR00T（建議 N1.6／N1.7：client 每一步都送出指令，任務中途換指令比較容易；N1.5 的 `lerobot-rollout` 是啟動時用 `--task` 固定指令）
-- 流程控制程式：把 ① GR00T 夾取 → ② 秤重 → ③ GR00T 放置 串起來
+- 錄示範資料：「Pick up the object」、「Place the object in the left bin」、「Place the object in the right bin」（一次一個物品；夾取 50、左 25、右 25，見 THOR_TODO §8）
+- 微調 GR00T N1.7（branch `groot-n1.7-force`）
+- [x] 流程控制程式：把 ① GR00T 夾取 → ② 秤重 → ③ GR00T 放置 串起來 → 2026-12-01 寫成 `scripts/hpi_sort_by_weight.py`（`--strategy.type=weight_sort`，`src/lerobot/rollout/strategies/weight_sort.py`），只用假模型、假手臂測過（THOR_TODO §10.1）
 - 之後可以比較：V4（力放在 state 裡）端到端學習分類，對照「程式秤重 + 換指令」

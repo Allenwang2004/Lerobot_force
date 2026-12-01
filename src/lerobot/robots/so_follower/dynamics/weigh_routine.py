@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -223,6 +224,48 @@ def classify_against_baseline(item_delta: float, baseline_deltas: list[float], n
     return Verdict("HEAVIER" if z > 0 else "LIGHTER", float(z))
 
 
+@dataclass
+class WeighReference:
+    """Baseline-item readings and the motion they were taken with (one weighing session)."""
+
+    baseline_deltas: list[float]  # (loaded - empty) of the baseline item, one per run, N
+    routine: WeighRoutineConfig  # motion of those runs; later weighings must use the same
+    pose_file: str  # weigh pose of those runs
+    feature_key: str  # e.g. "delta_fz_slef_up"
+    session_dir: str
+
+
+def load_weigh_reference(session_dir: str | Path, feature: str = "fz_slef") -> WeighReference:
+    """Read a ``scripts/hpi_weigh_routine.py`` session (``summary.csv`` + per-run ``config.json``).
+
+    The motion settings come from the latest baseline run, so a weighing compared against these
+    baselines repeats exactly the motion they were measured with.
+    """
+    import csv
+    import json
+
+    session = Path(session_dir)
+    with open(session / "summary.csv", newline="") as f:
+        rows = list(csv.DictReader(f))
+    key = f"delta_{feature}_{PHASE_UP}"
+    baseline = [r for r in rows if r["label"] == "baseline" and r.get(key, "") != ""]
+    if len(baseline) < 2:
+        raise ValueError(
+            f"{session}/summary.csv has {len(baseline)} baseline runs with {key}; need >= 2 "
+            "(record an empty run, then the baseline item, in that session)"
+        )
+    run_cfg = json.loads((session / baseline[-1]["run_id"] / "config.json").read_text())
+    fields = WeighRoutineConfig.__dataclass_fields__
+    routine = WeighRoutineConfig(**{k: v for k, v in run_cfg["routine"].items() if k in fields})
+    return WeighReference(
+        baseline_deltas=[float(r[key]) for r in baseline],
+        routine=routine,
+        pose_file=str(run_cfg["args"]["pose_file"]),
+        feature_key=key,
+        session_dir=str(session),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Hardware runner
 # ---------------------------------------------------------------------------
@@ -264,19 +307,15 @@ class WeighRoutine:
     def move_to(self, q_target_deg: np.ndarray) -> None:
         """Linear joint-space move at ``approach_speed_deg_s`` (largest joint sets the duration).
 
-        The gripper (0-100 range, not degrees) is limited by the same number per second.
+        The gripper (0-100 range, not degrees) is limited by the same number per second. The
+        estimator is fed every step so it is converged when the strokes start.
         """
-        from lerobot.utils.robot_utils import precise_sleep
+        from lerobot.robots.so_follower.leader_alignment import move_joints_linear
 
-        q_start = self.current_positions()
-        q_target = np.asarray(q_target_deg, dtype=float)
-        span = float(np.max(np.abs(q_target - q_start)))
-        n = max(1, int(np.ceil(span / self.cfg.approach_speed_deg_s * self.cfg.fps)))
-        for s in np.linspace(0.0, 1.0, n + 1)[1:]:
-            t0 = time.perf_counter()
-            self._send(q_start + s * (q_target - q_start))
-            self.read()  # keep the estimator fed so it is converged when the strokes start
-            precise_sleep(max(0.0, 1.0 / self.cfg.fps - (time.perf_counter() - t0)))
+        target = {f"{m}.pos": float(v) for m, v in zip(self.motor_names, q_target_deg, strict=True)}
+        move_joints_linear(
+            self.robot, target, speed_per_s=self.cfg.approach_speed_deg_s, fps=self.cfg.fps, on_step=self.read
+        )
 
     def run(self, q_bottom_deg: np.ndarray) -> WeighRunResult:
         """Execute warm-up + strokes from ``q_bottom_deg`` and return per-frame logs and stroke means.

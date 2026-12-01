@@ -227,7 +227,7 @@ python scripts/hpi_weigh_routine.py measure ... --session $S --label m200 --true
 重點：
 - 三種指令錄進**同一個資料集**（`lerobot-train` 一次讀一個資料集；每一幀都存了自己的指令文字，所以可以混在一起）：
   - 「Pick up the object」：從起始姿勢到夾起、抬高為止
-  - 「Place the object in the left bin」／「Place the object in the right bin」：**從秤重姿勢開始**（錄之前先用程式移到秤重姿勢）
+  - 「Place the object in the left bin」／「Place the object in the right bin」：**從秤重姿勢開始**（用 `--episode_start_pose_file`，見下面「放置 session 的流程」）
 - 每種指令一個 session：第一個 session 建立資料集，之後的 session 加 `--resume=true`、換 `--dataset.single_task`
 - 錄的時候開力估計，資料集裡會有力的欄位；V0 訓練用不到，但之後 V4 要用，所以照樣存
 - 資料透過 **Hugging Face 私人資料集**送到 Brev：每個 session 結束時自動上傳（`--dataset.push_to_hub=true --dataset.private=true`）
@@ -245,9 +245,24 @@ lerobot-record \
   --dataset.streaming_encoding=true --dataset.encoder_threads=2 \
   --dataset.push_to_hub=true --dataset.private=true --display_data=true
 
-# 之後的 session：同樣的指令，加 --resume=true，換 --dataset.single_task
-#   --resume=true --dataset.single_task="Place the object in the left bin"
-#   --resume=true --dataset.single_task="Place the object in the right bin"
+# 之後的 session：同樣的指令，加 --resume=true，換 --dataset.single_task。
+# 放置 session 另外加 --episode_start_pose_file（和秤重用的是同一個姿勢檔）：
+#   --resume=true --dataset.single_task="Place the object in the left bin"  --episode_start_pose_file=weigh_pose_orange_robot.json
+#   --resume=true --dataset.single_task="Place the object in the right bin" --episode_start_pose_file=weigh_pose_orange_robot.json
+```
+
+**放置 session 的流程**（`--episode_start_pose_file`，每條都會重複）：
+1. follower 自己移到秤重姿勢，夾爪打開
+2. 依照下面的隨機表，把該條要用的容器（重或輕）放進夾爪，按 Enter；夾爪夾緊。沒夾到（夾爪電流 ≤ 10）會自動打開，再放一次
+3. 終端機顯示每個關節「leader − follower」的差距；把 leader 擺到差距都在 3° 以內，**leader 夾爪要比 follower 更閉合**（不然開始錄時 follower 會鬆開）；保持 1 秒
+4. 開始錄這一條：用 leader 把物品放進箱子、退回
+5. 重置時間：把箱子裡的東西整理成下一條要的狀態（有時空、有時 1–3 個）
+
+follower 從頭到尾都維持力矩，不會掉下來。**不要**在兩條之間關掉 `lerobot-record` 再重開：重開時 follower 會短暫關掉力矩（`configure()`），夾著的物品會掉。
+
+隨機表（每個放置 session 錄之前產生一次，存起來照著做）：
+```bash
+python -c "import random; s=['heavy']*13+['light']*12; random.shuffle(s); print('\n'.join(f'{i}: {w}' for i, w in enumerate(s)))"
 ```
 - [ ] 相機的 `index_or_path` 用 `lerobot-find-cameras opencv` 確認
 - [ ] `--use_static_gate` 錄資料和部署要一樣（E032）
@@ -336,7 +351,35 @@ lerobot-rollout \
 - [ ] 第一次先用第 9 步的試訓練 checkpoint，只確認能載入、會動、速度多少
 - [ ] **【未驗證】** 推論速度。NVIDIA 用 Isaac-GR00T（不是 LeRobot）在 Thor 上量到 PyTorch 原生約 8 Hz（126 ms）；LeRobot 的數字要自己量
 - [ ] `--inference.queue_threshold` 不要超過 5（官方文件）
-- [ ] 中途換指令（夾起 → 秤重 → 放左／右）`lerobot-rollout` 做不到，要另外寫流程控制腳本（還沒寫）
+
+### 10.1 重量分類（夾起 → 秤重 → 放左／右）
+
+用 `scripts/hpi_sort_by_weight.py`：參數和 `lerobot-rollout` 一樣，另外加 `--strategy.type=weight_sort`。每一輪：
+1. 模型用「Pick up the object」夾取；夾爪電流 > 10 持續 0.5 秒、而且夾爪比起點高 3 cm 以上，就判定夾起來了（30 秒內沒成功算失敗）
+2. 暫停模型、清掉它還沒執行的動作；程式把手臂移到秤重姿勢、做和 E033 一樣的秤重動作，和 baseline 比較
+3. 換成「Place the object in the left/right bin」，模型從秤重姿勢放置 15 秒
+4. 回起始姿勢，等下一個物品
+
+**開始前**（每天、每次開機都要）：用 `hpi_weigh_routine.py` 量一個新 session：`empty` 一次、`baseline` 5 次。分類腳本會沿用這個 session 的秤重姿勢和動作參數；空手參考則在分類開始時和每 10 輪自動重量一次（會提示你確認夾爪是空的）。
+
+```bash
+python scripts/hpi_sort_by_weight.py \
+  --strategy.type=weight_sort \
+  --strategy.weigh_session_dir=outputs/weigh_routine/<今天的 session> \
+  --strategy.heavy_bin=left \
+  --policy.path=<checkpoint 資料夾或 HF repo> \
+  --policy.base_model_path=nvidia/GR00T-N1.7-3B --policy.n_action_steps=8 \
+  --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=orange_robot \
+  --robot.cameras="<和錄資料時一模一樣>" \
+  --task="Pick up the object" --device=cuda \
+  --inference.type=rtc --inference.rtc.enabled=True \
+  --inference.rtc.execution_horizon=8 --inference.queue_threshold=0
+```
+- [ ] 每一輪終端機會問物品；輸入真實重量（例如 `200`）方便事後算正確率，直接 Enter 也可以，`q` 結束
+- [ ] 結果：`outputs/weight_sort/<時間>/trials.csv`（每輪：夾取成功與否、秒數、判斷、z 分數、放到哪邊）和 `config.json`（所有參數、checkpoint、baseline、commit）
+- [ ] `--strategy.heavy_bin` 要和你錄示範時的約定一致（示範裡左右只是指令，不知道輕重；這裡決定「重的放哪邊」）
+- [ ] 可調的參數（第一次實測後再決定）：`--strategy.lift_min_m`（預設 0.03）、`--strategy.grasp_hold_s`（0.5）、`--strategy.pick_timeout_s`（30）、`--strategy.place_duration_s`（15）、`--strategy.max_weigh_attempts`（UNSURE 時再秤，預設 2 次，之後依正負號決定）
+- [ ] **【未驗證】** 整個流程只用假的模型和手臂測過；第一次上機先用第 9 步的試訓練 checkpoint，手放在急停（Ctrl+C）附近
 
 ## 11. 這個 branch 在 Mac 上已驗證的項目（2026-12-01）
 

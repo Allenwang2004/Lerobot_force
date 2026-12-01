@@ -177,6 +177,31 @@ from lerobot.utils.visualization_utils import (
 )
 
 
+def _prepare_episode_start(
+    robot: Robot, teleop: Teleoperator, start_pose: dict[str, float], cfg: "RecordConfig", events: dict
+) -> bool:
+    """Bring the follower to ``start_pose`` holding the object and wait for the leader to match.
+
+    Returns False when recording was stopped while waiting.
+    """
+    from lerobot.robots.so_follower.leader_alignment import move_joints_linear, wait_for_leader_alignment
+
+    open_pose = {**start_pose, "gripper.pos": cfg.episode_start_gripper_open_pos}
+    closed_pose = {**start_pose, "gripper.pos": cfg.episode_start_gripper_close_pos}
+    move_joints_linear(robot, open_pose, fps=cfg.dataset.fps)
+    while True:
+        input("Put the object between the gripper fingers, then press Enter... ")
+        move_joints_linear(robot, closed_pose, fps=cfg.dataset.fps)
+        if float(robot.get_observation()["gripper.current_raw"]) > 10.0:  # E032: squeezing reads 18-28
+            break
+        logging.warning("The gripper is not squeezing anything; opening it again")
+        move_joints_linear(robot, open_pose, fps=cfg.dataset.fps)
+    print("Move the leader arm to match the follower (errors in deg, leader - follower):")
+    return wait_for_leader_alignment(
+        robot, teleop, tol_deg=cfg.leader_align_tol_deg, should_abort=lambda: events["stop_recording"]
+    )
+
+
 def _resolve_dataset_create_root(dataset_root: str | Path | None) -> Path | None:
     """Use a fresh local root when the requested create-only root already exists.
 
@@ -241,6 +266,15 @@ class RecordConfig:
     # set false to see static loads (e.g. weighing) at the cost of a friction offset.
     # Use the same setting at record and deploy time.
     use_static_gate: bool | None = None
+    # Start every recorded episode from a saved pose (scripts/hpi_weigh_routine.py set_pose), for
+    # "place" demonstrations that begin at the weighing pose: the follower moves there with the
+    # gripper open, waits for the object (Enter), closes the gripper, then waits until the leader
+    # matches the follower so recording starts without a jump. The follower keeps its torque.
+    episode_start_pose_file: str | None = None
+    episode_start_gripper_open_pos: float = 60.0
+    episode_start_gripper_close_pos: float = 0.0
+    # Leader/follower agreement (deg) required before an episode starts from the saved pose.
+    leader_align_tol_deg: float = 3.0
 
     def __post_init__(self):
         if self.teleop is None:
@@ -585,6 +619,14 @@ def record(
 
         listener, events = init_keyboard_listener()
 
+        start_pose = None
+        if cfg.episode_start_pose_file is not None:
+            from lerobot.robots.so_follower.leader_alignment import load_pose_file
+
+            if not isinstance(teleop, Teleoperator):
+                raise ValueError("--episode_start_pose_file needs exactly one teleoperator (the leader arm)")
+            start_pose = load_pose_file(cfg.episode_start_pose_file, robot_id=cfg.robot.id)
+
         if not cfg.dataset.streaming_encoding:
             logging.info(
                 "Streaming encoding is disabled. If you have capable hardware, consider enabling it for way faster episode saving. --dataset.streaming_encoding=true --dataset.encoder_threads=2 # --dataset.rgb_encoder.vcodec=auto. More info in the documentation: https://huggingface.co/docs/lerobot/streaming_video_encoding"
@@ -595,6 +637,10 @@ def record(
             while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
                 episode_index = dataset.num_episodes
                 start_episode(robot)
+                if start_pose is not None:
+                    if not _prepare_episode_start(robot, teleop, start_pose, cfg, events):
+                        break
+                    timer.restart()  # the preparation is not loop time
                 log_say(f"Recording episode {episode_index}", cfg.play_sounds)
                 record_loop(
                     robot=robot,
