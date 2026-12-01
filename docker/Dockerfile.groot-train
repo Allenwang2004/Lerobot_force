@@ -1,0 +1,70 @@
+# GR00T N1.7 training image for a cloud GPU (Brev, x86_64 + NVIDIA GPU).
+#
+# Only the software lives in the image. Datasets come from the Hugging Face Hub and are cached,
+# together with the base model weights, in a host directory mounted at runtime; checkpoints are
+# written to another mounted host directory. Removing the container keeps both.
+#
+# Requirements on the host:
+#   - NVIDIA driver that supports CUDA 13 (`nvidia-smi` shows "CUDA Version: 13.x"): uv.lock pins
+#     torch 2.15.0 with the CUDA 13 runtime.
+#   - Docker with the NVIDIA Container Toolkit (`docker run --gpus all ...` works).
+#
+# Build (from the repo root):
+#   docker build -f docker/Dockerfile.groot-train --build-arg GIT_COMMIT=$(git rev-parse HEAD) \
+#     -t lerobot-groot-train:$(git rev-parse --short HEAD) .
+# .git is not copied into the image (.dockerignore); the commit is kept in $LEROBOT_GIT_COMMIT.
+#
+# Run (HF_TOKEN must be able to read the private dataset and the gated nvidia/Cosmos-Reason2-2B):
+#   docker run --rm -it --gpus all --shm-size=16g \
+#     -e HF_TOKEN \
+#     -v $HOME/hf_cache:/home/user_lerobot/.cache/huggingface \
+#     -v $HOME/outputs:/outputs \
+#     lerobot-groot-train:<tag> \
+#     lerobot-train --dataset.repo_id=<user>/<dataset> --output_dir=/outputs/<run name> ...
+#
+# The full training command is in docs/project/THOR_TODO.md section 9.
+
+ARG CUDA_VERSION=13.0.1
+ARG OS_VERSION=24.04
+FROM nvidia/cuda:${CUDA_VERSION}-base-ubuntu${OS_VERSION}
+
+ARG PYTHON_VERSION=3.12
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PATH=/lerobot/.venv/bin:$PATH
+
+# ffmpeg: video decoding of LeRobot datasets.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential curl ca-certificates \
+    libglib2.0-0 libgl1 libegl1 ffmpeg \
+    python${PYTHON_VERSION} python${PYTHON_VERSION}-venv python${PYTHON_VERSION}-dev \
+    && curl -LsSf https://astral.sh/uv/install.sh | sh \
+    && mv /root/.local/bin/uv /usr/local/bin/uv \
+    && useradd --create-home --shell /bin/bash user_lerobot \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /lerobot
+RUN mkdir -p /outputs && chown -R user_lerobot:user_lerobot /lerobot /outputs
+USER user_lerobot
+
+ENV HOME=/home/user_lerobot \
+    HF_HOME=/home/user_lerobot/.cache/huggingface \
+    HF_LEROBOT_HOME=/home/user_lerobot/.cache/huggingface/lerobot \
+    TORCH_HOME=/home/user_lerobot/.cache/torch \
+    TRITON_CACHE_DIR=/home/user_lerobot/.cache/triton
+
+# Dependencies first (cached layer), pinned by uv.lock. Only the extras training needs:
+# groot (transformers, peft, diffusers, timm, dataset) and training (accelerate, trackio).
+RUN uv venv --python python${PYTHON_VERSION}
+COPY --chown=user_lerobot:user_lerobot setup.py pyproject.toml uv.lock README.md MANIFEST.in ./
+RUN uv sync --locked --extra groot --extra training --no-install-project --no-cache
+
+# Then the code.
+COPY --chown=user_lerobot:user_lerobot . .
+RUN uv sync --locked --extra groot --extra training --no-cache
+
+# Last, so a new commit does not invalidate the dependency layers.
+ARG GIT_COMMIT=unknown
+ENV LEROBOT_GIT_COMMIT=${GIT_COMMIT}
+
+CMD ["/bin/bash"]

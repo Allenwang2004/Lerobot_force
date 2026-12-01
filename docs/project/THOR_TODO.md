@@ -196,42 +196,96 @@ python scripts/hpi_weigh_routine.py measure ... --session $S --label m200 --true
 ## 8. 錄 GR00T 示範資料（A 階段通過後）
 
 詳細設計見 `TODO_weight_sorting.md` B 階段。重點：
-- 兩種 episode 分開錄：
+- 三種指令錄進**同一個資料集**（`lerobot-train` 一次讀一個資料集；每一幀都存了自己的指令文字，所以可以混在一起）：
   - 「Pick up the object」：從起始姿勢到夾起、抬高為止
-  - 「Place the object in the left bin」／「... right bin」：**從秤重姿勢開始**（錄之前先用程式移到秤重姿勢）
+  - 「Place the object in the left bin」／「Place the object in the right bin」：**從秤重姿勢開始**（錄之前先用程式移到秤重姿勢）
+- 每種指令一個 session：第一個 session 建立資料集，之後的 session 加 `--resume=true`、換 `--dataset.single_task`
 - 錄的時候開力估計，資料集裡會有力的欄位；V0 訓練用不到，但之後 V4 要用，所以照樣存
+- 資料透過 **Hugging Face 私人資料集**送到 Brev：每個 session 結束時自動上傳（`--dataset.push_to_hub=true --dataset.private=true`）
 
 ```bash
+# 第一個 session（建立資料集）
 lerobot-record \
   --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=orange_robot \
   --robot.cameras="{ front: {type: opencv, index_or_path: /dev/video0, width: 640, height: 480, fps: 30, fourcc: MJPG}, wrist: {type: opencv, index_or_path: /dev/video2, width: 640, height: 480, fps: 30, fourcc: MJPG} }" \
   --teleop.type=so101_leader --teleop.port=/dev/ttyACM1 --teleop.id=<leader id> \
   --enable_torque_estimator=true --estimation_method=ekf --use_static_gate=false \
-  --dataset.repo_id=<hf 帳號>/weight_sort_pick --dataset.root=~/datasets/weight_sort/pick \
+  --dataset.repo_id=<hf 帳號>/weight_sort --dataset.root=~/datasets/weight_sort \
   --dataset.single_task="Pick up the object" \
   --dataset.num_episodes=<條數> --dataset.episode_time_s=<秒> --dataset.reset_time_s=<秒> \
   --dataset.streaming_encoding=true --dataset.encoder_threads=2 \
-  --dataset.push_to_hub=false --display_data=true
+  --dataset.push_to_hub=true --dataset.private=true --display_data=true
+
+# 之後的 session：同樣的指令，加 --resume=true，換 --dataset.single_task
+#   --resume=true --dataset.single_task="Place the object in the left bin"
+#   --resume=true --dataset.single_task="Place the object in the right bin"
 ```
 - [ ] 相機的 `index_or_path` 用 `lerobot-find-cameras opencv` 確認
 - [ ] `--use_static_gate` 錄資料和部署要一樣（E032）
 - [ ] 條數、每條秒數：開始前決定（未定）
-- [ ] 資料送到 Brev 的方式：未定（Hugging Face 私人 repo 或 rsync）
+- [ ] 上傳後到 `https://huggingface.co/datasets/<hf 帳號>/weight_sort` 確認是 **Private**，episode 數正確
+- [ ] 如果某次上傳失敗（網路），資料還在 `~/datasets/weight_sort`，之後補傳：
+  ```bash
+  hf upload <hf 帳號>/weight_sort ~/datasets/weight_sort --repo-type dataset --private
+  ```
+  **【未驗證】** 用 `hf upload` 手動上傳時，LeRobot 讀資料集要的版本 tag（`v3.0`）不會自動建立；能的話優先用 `lerobot-record` 的自動上傳
 
 ## 9. 在 Brev 訓練 N1.7（V0）
 
-在 Brev 上做，不在 Thor。Docker 檔案還沒寫。參數照官方文件 `docs/source/groot.mdx`（N1.7 用相對動作、bf16）：
+在 Brev 上做，不在 Thor。用 `docker/Dockerfile.groot-train`：image 裡只有程式和套件；資料集從 Hugging Face 下載，和模型權重一起快取在主機的資料夾；checkpoint 寫到主機的另一個資料夾。容器刪掉，這些都還在。
+
+### 9.1 Brev 機器檢查
+```bash
+nvidia-smi                       # 驅動要支援 CUDA 13（右上角 "CUDA Version: 13.x"）：uv.lock 鎖的是 torch 2.15 + CUDA 13
+docker run --rm --gpus all nvidia/cuda:13.0.1-base-ubuntu24.04 nvidia-smi   # 確認容器看得到 GPU
+df -h ~                          # image 約 15 GB【未驗證】，加上資料集、模型權重和 checkpoint
+```
+- [ ] CUDA 版本低於 13 的話**先停下來**：換一台驅動較新的機器，或另外處理 torch 版本（會改到套件版本，要先討論）
+
+### 9.2 Build image
+```bash
+git clone https://github.com/Allenwang2004/Lerobot_force.git && cd Lerobot_force
+git checkout groot-n1.7-force
+docker build -f docker/Dockerfile.groot-train --build-arg GIT_COMMIT=$(git rev-parse HEAD) \
+  -t lerobot-groot-train:$(git rev-parse --short HEAD) .
+```
+
+### 9.3 訓練
+`HF_TOKEN` 要能讀你的私人資料集和 `nvidia/Cosmos-Reason2-2B`（在 https://huggingface.co/settings/tokens 建一個 read token）。訓練參數照官方文件 `docs/source/groot.mdx` 和 HF blog（N1.7 用相對動作、bf16）：
 
 ```bash
-lerobot-train \
-  --policy.type=groot --policy.base_model_path=nvidia/GR00T-N1.7-3B --policy.embodiment_tag=new_embodiment \
-  --policy.chunk_size=16 --policy.n_action_steps=16 \
-  --policy.use_relative_actions=true --policy.relative_exclude_joints='["gripper"]' \
-  --policy.use_bf16=true --steps=20000 --batch_size=64 \
-  --dataset.repo_id=<資料集> --output_dir=<輸出資料夾>
+export HF_TOKEN=<read token>
+TAG=$(git rev-parse --short HEAD)
+RUN=groot17_v0_$(date +%Y%m%d_%H%M%S)
+mkdir -p ~/hf_cache ~/outputs
+docker run --rm -it --gpus all --shm-size=16g \
+  -e HF_TOKEN \
+  -v ~/hf_cache:/home/user_lerobot/.cache/huggingface \
+  -v ~/outputs:/outputs \
+  lerobot-groot-train:$TAG \
+  lerobot-train \
+    --policy.type=groot --policy.base_model_path=nvidia/GR00T-N1.7-3B --policy.embodiment_tag=new_embodiment \
+    --policy.chunk_size=16 --policy.n_action_steps=16 \
+    --policy.use_relative_actions=true --policy.relative_exclude_joints='["gripper"]' \
+    --policy.use_bf16=true --policy.push_to_hub=false \
+    --dataset.repo_id=<hf 帳號>/weight_sort \
+    --steps=20000 --batch_size=64 --save_freq=2000 \
+    --output_dir=/outputs/$RUN --job_name=$RUN
 ```
-- [ ] 先用一小段資料跑幾百步，確認能載入、能訓練，再跑完整的
-- [ ] 訓練完把整個 checkpoint 資料夾（`pretrained_model/`）複製到 Thor
+- [ ] 第一次用 `--steps=200 --save_freq=100`，確認能載入模型、loss 有下降、checkpoint 有寫出來，再跑完整的
+- [ ] 用 `tmux` 開，避免 SSH 斷線就停止
+- [ ] 記下 image tag（= commit）、`$RUN`、Brev 機型，寫進 journal
+- [ ] 顯存不夠（OOM）的話：先降 `--batch_size`，**改了要記下來**（這是超參數）
+
+### 9.4 把模型帶回 Thor
+兩種方式擇一：
+- 上傳到 Hugging Face 私人模型 repo（和資料集一樣的流程）：
+  ```bash
+  hf upload <hf 帳號>/groot17_weight_sort_v0 ~/outputs/$RUN/checkpoints/last/pretrained_model --repo-type model --private
+  ```
+  Thor 上 `--policy.path=<hf 帳號>/groot17_weight_sort_v0`
+- 或直接複製整個 `checkpoints/last/pretrained_model/` 資料夾到 Thor，`--policy.path=<資料夾路徑>`
+- [ ] 訓練完把 Brev 機器停掉
 
 ## 10. 在 Thor 跑 N1.7 推論
 
@@ -278,7 +332,5 @@ lerobot-rollout \
 
 ## 12. 還沒決定的事
 
-- Brev 用的訓練 Dockerfile
-- 資料送到 Brev 的方式
 - 示範資料的條數、每條長度
 - 流程控制腳本（夾起 → 秤重 → 放置）
