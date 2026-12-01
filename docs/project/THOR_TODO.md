@@ -203,10 +203,10 @@ python scripts/hpi_weigh_routine.py measure ... --session $S --label m200 --true
 
 | 指令 | 條數 | 每條長度（約） | 起點 |
 |---|---|---|---|
-| Pick up the object | 50 | 20 秒 | 固定的起始姿勢，物品在桌上 |
+| Pick up the object | 50 | 15 秒 | 固定的起始姿勢，物品在桌上 |
 | Place the object in the left bin | 25 | 15 秒 | 秤重姿勢，物品在夾爪裡 |
 | Place the object in the right bin | 25 | 15 秒 | 秤重姿勢，物品在夾爪裡 |
-| **合計** | **100** | | 純錄製約 30 分鐘，含重置約 2 小時 |
+| **合計** | **100** | | 純錄製約 25 分鐘，含重置約 2 小時 |
 
 依據：`AGENT_GUIDE.md` 建議每個任務先錄 50 條、訓練看結果再擴充；E016 擦拭資料集 60 條。夾取最難（起點會變），給完整 50 條；放置從固定姿勢開始，左右各 25 條，兩邊一樣多，避免模型偏向某一邊。這不是 N1.7 驗證過的數字，第一輪訓練後再調整。
 
