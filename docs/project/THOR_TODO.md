@@ -405,4 +405,3 @@ python scripts/hpi_sort_by_weight.py \
 ## 12. 還沒決定的事
 
 - 每條的實際秒數：§8.1 是估計值，第一條錄完後依實際動作時間調整 `--dataset.episode_time_s`
-- 流程控制腳本（夾起 → 秤重 → 放置）
