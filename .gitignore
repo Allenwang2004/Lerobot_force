@@ -175,6 +175,8 @@ motor_recordings/
 .cache/*
 *.stl
 *.urdf
+# The torque estimator loads these at runtime (pinocchio, inertial parameters only; meshes not needed)
+!src/lerobot/robots/so_follower/SOARM101/SO101/*.urdf
 *.xml
 *.part
 
