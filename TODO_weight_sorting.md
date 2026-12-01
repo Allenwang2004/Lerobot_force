@@ -24,27 +24,28 @@
 
 ## A1. 獨立的秤重腳本（先不接 teleoperate）
 
-檔案：`scripts/hpi_weigh_routine.py`。只連 follower，不連 leader，以避免「程式接管手臂」和「遙控」互相衝突。
+檔案：`scripts/hpi_weigh_routine.py`（入口）＋ `src/lerobot/robots/so_follower/dynamics/weigh_routine.py`（之後流程控制腳本也會用到）。**程式已完成、單元測試和假機器人跑過，還沒上機（2026-12-01）**。只連 follower，不連 leader，以避免「程式接管手臂」和「遙控」互相衝突。
 
-- [ ] 連線 follower，掛上估計器 pipeline（`make_so_torque_pipeline_steps`，`estimation_method="ekf"`、`use_static_gate=False`）
-- [ ] 啟動時檢查 EKF 真的有在跑（沒有退回 LPF），否則中止
+- [x] 連線 follower，掛上估計器 pipeline（`make_so_torque_pipeline_steps`，`estimation_method="ekf"`、`use_static_gate=False`）
+- [x] 啟動時檢查 EKF 真的有在跑（沒有退回 LPF），否則中止
 - [ ] **定義秤重動作**：從固定的「秤重起點」姿勢開始，在關節空間做固定的上下來回
-  - [ ] 決定動哪幾個關節（候選：shoulder_lift + elbow_flex 一起動，讓夾爪尖端大致垂直移動 10–15 cm）
-  - [ ] 速度固定（例如一趟約 1.5 秒）；來回次數 N（先試 3 次）
-  - [ ] 每一趟的頭尾各丟掉約 0.25 秒（加速度、齒輪間隙）
-  - [ ] 不能超出關節範圍；設定 `max_relative_target` 限制每步的移動量
-- [ ] **空手參考**：夾爪閉合、沒夾東西，做一次同樣的動作，記下往上／往下的 fz 平均
-- [ ] **量測物品**：用指令讓夾爪夾住（手動把物品放進夾爪），確認夾爪電流 > 10，再做同樣的動作
-- [ ] 輸出：Δfz_up、Δfz_down、兩者平均、每一趟的數值（看一致性）
+  - [x] 決定動哪幾個關節（候選：shoulder_lift + elbow_flex 一起動，讓夾爪尖端大致垂直移動 10–15 cm）→ 只動這兩個關節，用 IK 算出正上方 `--stroke_height_m`（預設 0.10 m）的終點
+  - [x] 速度固定（例如一趟約 1.5 秒）；來回次數 N（先試 3 次）
+  - [x] 每一趟的開頭丟掉 0.25 秒（加速度、齒輪間隙）；上下兩端各停 0.5 秒
+  - [x] 不能超出關節範圍（檢查 URDF 限制）；設定 `max_relative_target` 限制每步的移動量（預設 10°）
+- [x] **空手參考**：夾爪閉合、沒夾東西，做一次同樣的動作，記下往上／往下的 fz 平均
+- [x] **量測物品**：用指令讓夾爪夾住（手動把物品放進夾爪），確認夾爪電流 > 10，再做同樣的動作
+- [x] 輸出：Δfz_up、Δfz_down、兩者平均、每一趟的數值（看一致性）
 - [ ] **決定分類用哪個特徵**：只用往上（訊號大）、上下平均，或兩個都記錄，由 A3 的結果決定
-- [ ] 存檔：每次量測存一份 CSV（時間、關節、電流、fz），並追加一行到彙總表
+  - 兩種都記錄：`fz`，以及 `fz_slef`（只用 shoulder_lift + elbow_flex 的 τ_ext 換算的垂直力）。E032 離線比較：往上抬時 `fz_slef` 兩次錄影只差 7%（fz 差 26%），樣本只有 8 次夾取、單一重量。分類預設用 `delta_fz_slef_up`（`--classify_feature` 可改）
+- [x] 存檔：每次量測存一份 CSV（時間、關節、電流、fz），並追加一行到彙總表
 
 ## A2. 基準與判斷
 
-- [ ] 「設定基準」模式：用基準物品量 5 次，存平均值和標準差（例如 `baseline_<robot_id>.json`）
-- [ ] 「判斷」模式：量一次，比基準大 → `HEAVIER`，小 → `LIGHTER`；差距在雜訊範圍內 → `UNSURE`
-  - [ ] 門檻：先用「基準 ± 2 個標準差」，A3 之後再調整
-- [ ] 印出判斷結果和信心（距離門檻幾個標準差）
+- [x] 「設定基準」模式：用基準物品量 5 次，存平均值和標準差 → 改成 `--label baseline` 的量測都寫進同一個 session 的 `summary.csv`，判斷時從那裡算平均和標準差
+- [x] 「判斷」模式：量一次，比基準大 → `HEAVIER`，小 → `LIGHTER`；差距在雜訊範圍內 → `UNSURE`
+  - [x] 門檻：先用「基準 ± 2 個標準差」，A3 之後再調整
+- [x] 印出判斷結果和信心（距離門檻幾個標準差）
 
 ## A3. 驗證實驗（記錄成 E033）
 
