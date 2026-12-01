@@ -213,6 +213,8 @@ python scripts/hpi_weigh_routine.py measure ... --session $S --label m200 --true
 **錄的時候要做到：**
 - [ ] 桌上只放一個物品
 - [ ] 夾取：物品起點只在一個約 20 × 20 cm 的範圍內變化；用不同重量的容器輪流錄
+- [ ] 夾取 session 的**前 3 條**：物品放在桌上用膠帶標記的固定位置（備案 A 要重播其中一條，見 §10.2）；膠帶留著不要撕
+- [ ] 照 夾取 → 放左 → 放右 的順序錄，episode 編號才會是 0–49、50–74、75–99（§10.2 要用）
 - [ ] 放置：**重的和輕的隨機分到左右**（例如左邊 25 條裡大約一半重、一半輕）。容器外觀一樣，模型只能靠指令決定左右，不能從物品學到捷徑
 - [ ] 箱子的狀態要有變化：有時空的，有時已經有 1–3 個物品，左右不一定一樣多（部署時箱子會越放越滿）
 - [ ] 同一個人操作，每條的節奏差不多；鏡頭位置和光線固定
@@ -380,6 +382,66 @@ python scripts/hpi_sort_by_weight.py \
 - [ ] `--strategy.heavy_bin` 要和你錄示範時的約定一致（示範裡左右只是指令，不知道輕重；這裡決定「重的放哪邊」）
 - [ ] 可調的參數（第一次實測後再決定）：`--strategy.lift_min_m`（預設 0.03）、`--strategy.grasp_hold_s`（0.5）、`--strategy.pick_timeout_s`（30）、`--strategy.place_duration_s`（15）、`--strategy.max_weigh_attempts`（UNSURE 時再秤，預設 2 次，之後依正負號決定）
 - [ ] **【未驗證】** 整個流程只用假的模型和手臂測過；第一次上機先用第 9 步的試訓練 checkpoint，手放在急停（Ctrl+C）附近
+
+### 10.2 備案：模型來不及訓練時
+
+夾取和放置可以各自選「模型」或「重播」：`--strategy.pick_source=policy|replay`、`--strategy.place_source=policy|replay`。重播就是把 `weight_sort` 資料集裡某一條示範的動作原樣送出去；秤重、判斷左右、`trials.csv` 都和 §10.1 一樣。重播在同一個程式裡做，follower 不會掉力矩（不能用 `lerobot-replay`，理由同 §8.2）。
+
+| | 夾取 | 放置 | 用的腳本 | 需要 |
+|---|---|---|---|---|
+| A | 重播 | 重播 | `scripts/hpi_sort_by_weight_scripted.py` | 只要錄好的資料；不用 checkpoint、GPU、相機 |
+| B | ACT | 重播 | `scripts/hpi_sort_by_weight.py` | 只用夾取 50 條訓練的 ACT |
+| C | GR00T | GR00T 或重播 | `scripts/hpi_sort_by_weight.py` | §9 的完整訓練 |
+
+**選要重播哪一條**：照 §8 的順序錄，episode 編號是夾取 0–49、放左 50–74、放右 75–99（中間有刪掉或重錄就不是，先在 Hugging Face 頁面或 `meta/episodes` 確認）。程式會檢查那一條的指令文字，選錯（例如把放左的編號給夾取）會直接報錯。
+- 夾取：A 只有在物品放在**和那一條示範一樣的位置**才夾得到。錄夾取 session 時，前 3 條把物品放在桌上用膠帶標記的位置（仍在 20 × 20 cm 範圍內），A 就從這 3 條裡挑最乾淨的一條；之後部署時物品也放在膠帶上。
+- 放置：左右各挑一條動作乾淨、放得準的。放置的起點本來就固定（秤重姿勢），箱子位置也固定，所以重播應該和模型差不多；但箱子裡已經有東西時，重播不會避開，要實測。
+- 重播的夾取判定：重播結束時夾爪電流 > 10、而且比開始時高 `lift_min_m`（3 cm）以上才算成功；不會像模型那樣中途提早結束。
+
+**A：完全不用模型**
+```bash
+python scripts/hpi_sort_by_weight_scripted.py \
+  --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=orange_robot \
+  --strategy.weigh_session_dir=outputs/weigh_routine/<今天的 session> \
+  --strategy.heavy_bin=left \
+  --strategy.replay_repo_id=<hf 帳號>/weight_sort --strategy.replay_root=~/datasets/weight_sort \
+  --strategy.pick_episode=<0–2 之一> --strategy.place_left_episode=<50–74 之一> --strategy.place_right_episode=<75–99 之一>
+```
+- 啟動前手臂放在休息姿勢；結束（含 Ctrl+C）時會先回到啟動時的位置再放掉力矩
+- 只讀 action 欄位，不會下載影片
+
+**B：ACT 只學夾取**
+
+訓練（Brev，用 §9 同一個 image；ACT 不需要 `groot` 套件）。只用夾取的 50 條：
+```bash
+RUN=act_pick_$(date +%Y%m%d_%H%M%S)
+docker run --rm -it --gpus all --shm-size=16g -e HF_TOKEN \
+  -v ~/hf_cache:/home/user_lerobot/.cache/huggingface -v ~/outputs:/outputs \
+  lerobot-groot-train:$TAG \
+  lerobot-train \
+    --policy.type=act --policy.device=cuda --policy.push_to_hub=false \
+    --dataset.repo_id=<hf 帳號>/weight_sort --dataset.episodes="[$(seq -s, 0 49)]" \
+    --batch_size=8 --steps=30000 --save_freq=5000 \
+    --output_dir=/outputs/$RUN --job_name=$RUN
+```
+- `--batch_size=8`、`--steps=30000` 是 `AGENT_GUIDE.md` §7.3 給 ACT 單一任務約 50 條的起點（30k–80k），不是這個任務驗證過的數字；第一次先用 `--steps=200` 確認能跑
+- **【未驗證】** ACT 訓練要多久沒有實測數字；ACT 比 GR00T 小很多，Thor 上直接訓練也可能可行（沒試過）
+
+部署（ACT 不支援 RTC，用預設的同步推論，不要加 `--inference.*`）：
+```bash
+python scripts/hpi_sort_by_weight.py \
+  --strategy.type=weight_sort \
+  --strategy.weigh_session_dir=outputs/weigh_routine/<今天的 session> --strategy.heavy_bin=left \
+  --strategy.pick_source=policy --strategy.place_source=replay \
+  --strategy.replay_repo_id=<hf 帳號>/weight_sort --strategy.replay_root=~/datasets/weight_sort \
+  --strategy.place_left_episode=<50–74 之一> --strategy.place_right_episode=<75–99 之一> \
+  --policy.path=<ACT checkpoint> \
+  --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=orange_robot \
+  --robot.cameras="<和錄資料時一模一樣>" \
+  --task="Pick up the object" --device=cuda
+```
+- [ ] **【未驗證】** ACT 接在 `weight_sort` 流程裡（同步推論下的暫停、清空動作佇列）只在測試裡用假的推論引擎跑過，沒有用真的 ACT 跑過
+- [ ] **【未驗證】** 重播整段只用假手臂測過；第一次上機先用 A，手放在 Ctrl+C 附近
 
 ## 11. 這個 branch 在 Mac 上已驗證的項目（2026-12-01）
 

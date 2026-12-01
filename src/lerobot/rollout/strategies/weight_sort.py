@@ -15,8 +15,13 @@ One trial (docs/project/TODO_weight_sorting.md, docs/project/THOR_TODO.md sectio
 An empty-gripper reference is weighed at the start and every ``empty_reference_every`` trials,
 because the reading drifts between sessions (E032).
 
-Run through ``scripts/hpi_sort_by_weight.py``, which registers ``--strategy.type=weight_sort``
-and then runs ``lerobot-rollout``.
+Fallbacks (THOR_TODO.md section 10.2): ``pick_source`` and ``place_source`` can each be
+``"replay"`` instead of ``"policy"``; that phase then replays one episode of the recorded dataset
+(``trajectory_replay.py``). A replayed pick succeeds when, at the end of the clip, the gripper
+squeezes and the TCP is ``lift_min_m`` above where it started.
+
+Run through ``scripts/hpi_sort_by_weight.py`` (``lerobot-rollout`` with a policy for at least one
+phase), or ``scripts/hpi_sort_by_weight_scripted.py`` when both phases are replayed (no policy).
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ from .core import send_next_action
 logger = logging.getLogger(__name__)
 
 BINS = ("left", "right")
+SOURCES = ("policy", "replay")
 
 
 @RolloutStrategyConfig.register_subclass("weight_sort")
@@ -71,8 +77,32 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
     lift_min_m: float = 0.03
     place_duration_s: float = 15.0
 
+    # "policy" or "replay" (one recorded episode; for replay the object must sit where it was then)
+    pick_source: str = "policy"
+    place_source: str = "policy"
+    replay_repo_id: str = ""  # dataset holding the episodes to replay, e.g. <user>/weight_sort
+    replay_root: str | None = None
+    pick_episode: int = -1
+    place_left_episode: int = -1
+    place_right_episode: int = -1
+    replay_approach_speed_deg_s: float = 20.0  # move to the clip's first frame at this speed
+
     n_trials: int = 0  # 0 = until "q" at the prompt
     output_dir: str = "outputs/weight_sort"
+
+    @property
+    def uses_policy(self) -> bool:
+        return "policy" in (self.pick_source, self.place_source)
+
+    def replay_episodes(self) -> dict[str, int]:
+        """Episode index per replayed phase: ``pick``, ``place_left``, ``place_right``."""
+        episodes = {}
+        if self.pick_source == "replay":
+            episodes["pick"] = self.pick_episode
+        if self.place_source == "replay":
+            episodes["place_left"] = self.place_left_episode
+            episodes["place_right"] = self.place_right_episode
+        return episodes
 
     def validate(self) -> None:
         """Checked in setup() rather than __post_init__, so draccus can build a default instance."""
@@ -82,6 +112,15 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
             raise ValueError(f"--strategy.heavy_bin must be one of {BINS}")
         if self.max_weigh_attempts < 1:
             raise ValueError("--strategy.max_weigh_attempts must be >= 1")
+        for name in ("pick_source", "place_source"):
+            if getattr(self, name) not in SOURCES:
+                raise ValueError(f"--strategy.{name} must be one of {SOURCES}")
+        episodes = self.replay_episodes()
+        if episodes and not self.replay_repo_id:
+            raise ValueError("--strategy.replay_repo_id is required when a phase is replayed")
+        unset = [f"--strategy.{name}_episode" for name, index in episodes.items() if index < 0]
+        if unset:
+            raise ValueError(f"Set {', '.join(unset)} (episode indices of the replay dataset)")
 
 
 class GraspDetector:
@@ -175,12 +214,16 @@ class WeightSortStrategy(BaseStrategy):
         self._pin_ctx = build_pinocchio_context(robot_cfg.type)
         self._routine = WeighRoutine(robot, pipeline, self._pin_ctx, self._reference.routine)
         self._grasp = GraspDetector(cfg.holding_min_gripper_current, cfg.grasp_hold_s, cfg.lift_min_m)
+        self._clips = self._load_clips()
 
         self._out = Path(cfg.output_dir) / datetime.now().strftime("%Y%m%d_%H%M%S")
         self._out.mkdir(parents=True, exist_ok=False)
         (self._out / "config.json").write_text(json.dumps({
             "strategy": asdict(cfg),
-            "policy_path": str(getattr(ctx.runtime.cfg.policy, "pretrained_path", "")),
+            "policy_path": str(getattr(getattr(ctx.runtime.cfg, "policy", None), "pretrained_path", ""))
+            if cfg.uses_policy
+            else "",
+            "replay_clips": {name: clip.source for name, clip in self._clips.items()},
             "weigh_reference": asdict(self._reference),
             "git_commit": _git_commit(),
         }, indent=2, default=str))
@@ -189,7 +232,21 @@ class WeightSortStrategy(BaseStrategy):
         logger.info("Weight sorting: %d baseline runs from %s; output %s",
                     len(self._reference.baseline_deltas), cfg.weigh_session_dir, self._out)
 
-        self._init_engine(ctx)
+        if cfg.uses_policy:
+            self._init_engine(ctx)
+
+    def _load_clips(self) -> dict[str, Any]:
+        from lerobot.robots.so_follower.trajectory_replay import load_replay_clip
+
+        cfg = self.config
+        expected = {"pick": cfg.pick_task, "place_left": cfg.place_left_task, "place_right": cfg.place_right_task}
+        clips = {}
+        for name, episode in cfg.replay_episodes().items():
+            clip = load_replay_clip(cfg.replay_repo_id, cfg.replay_root, episode)
+            if expected[name] not in clip.task:
+                raise ValueError(f"{clip.source} has task {clip.task!r}, expected {expected[name]!r} for {name}")
+            clips[name] = clip
+        return clips
 
     @staticmethod
     def _motors() -> list[str]:
@@ -241,6 +298,44 @@ class WeightSortStrategy(BaseStrategy):
             self.hold_control_state(ctx.hardware)
         return grasped, time.perf_counter() - start
 
+    def _play(self, ctx: RolloutContext, name: str) -> None:
+        """Replay a clip, starting from the servo goals so a held object stays squeezed."""
+        from lerobot.robots.so_follower.leader_alignment import read_goal_positions
+        from lerobot.robots.so_follower.trajectory_replay import play_clip
+
+        robot = ctx.hardware.robot_wrapper
+        play_clip(
+            robot,
+            self._clips[name],
+            approach_speed_deg_s=self.config.replay_approach_speed_deg_s,
+            start=read_goal_positions(robot),
+            should_stop=ctx.runtime.shutdown_event.is_set,
+        )
+
+    def _pick(self, ctx: RolloutContext, timer: CycleTimer | None) -> tuple[bool, float]:
+        """Pick phase; returns (grasped and lifted, seconds)."""
+        cfg = self.config
+        if cfg.pick_source == "policy":
+            assert timer is not None
+            return self._run_policy(ctx, timer, cfg.pick_task, cfg.pick_timeout_s, detect_grasp=True)
+        robot = ctx.hardware.robot_wrapper
+        start = time.perf_counter()
+        z0 = self._tcp_z(robot.get_observation())
+        self._play(ctx, "pick")
+        obs = robot.get_observation()
+        lifted = self._tcp_z(obs) - z0 >= cfg.lift_min_m
+        squeezing = float(obs["gripper.current_raw"]) > cfg.holding_min_gripper_current
+        return lifted and squeezing, time.perf_counter() - start
+
+    def _place(self, ctx: RolloutContext, timer: CycleTimer | None, bin_name: str) -> None:
+        cfg = self.config
+        if cfg.place_source == "policy":
+            assert timer is not None
+            task = cfg.place_left_task if bin_name == "left" else cfg.place_right_task
+            self._run_policy(ctx, timer, task, cfg.place_duration_s, detect_grasp=False)
+        else:
+            self._play(ctx, f"place_{bin_name}")
+
     # ------------------------------------------------------------------ program phases
 
     def _weigh_once(self) -> dict[str, float]:
@@ -285,9 +380,10 @@ class WeightSortStrategy(BaseStrategy):
 
     def run(self, ctx: RolloutContext) -> None:
         cfg = self.config
-        interpolator = self._require_interpolator()
-        timer = CycleTimer(ctx.runtime.cfg.fps, interpolator.multiplier, records_data=False,
-                           report=ctx.runtime.cadence_report)
+        timer = None
+        if cfg.uses_policy:
+            timer = CycleTimer(ctx.runtime.cfg.fps, self._require_interpolator().multiplier, records_data=False,
+                               report=ctx.runtime.cadence_report)
         trials_csv = self._out / "trials.csv"
         trial = 0
         try:
@@ -307,7 +403,7 @@ class WeightSortStrategy(BaseStrategy):
                 except ValueError:
                     row["true_mass_g"] = ""
 
-                grasped, pick_s = self._run_policy(ctx, timer, cfg.pick_task, cfg.pick_timeout_s, detect_grasp=True)
+                grasped, pick_s = self._pick(ctx, timer)
                 row.update(pick_ok=int(grasped), pick_s=round(pick_s, 2))
                 if not grasped:
                     logger.warning("Pick failed (no grasp + lift within %.0f s)", cfg.pick_timeout_s)
@@ -321,7 +417,7 @@ class WeightSortStrategy(BaseStrategy):
                     row.update(weigh_attempts=attempts, verdict=verdict.label, z_score=round(verdict.z_score, 2),
                                decided=decided, bin=bin_name, delta=round(delta, 4), place_task=task)
                     logger.info("Trial %d: %s -> %s bin", trial, decided, bin_name)
-                    self._run_policy(ctx, timer, task, cfg.place_duration_s, detect_grasp=False)
+                    self._place(ctx, timer, bin_name)
 
                 self.return_to_initial_position(ctx.hardware)
                 new_file = not trials_csv.exists()
@@ -332,5 +428,6 @@ class WeightSortStrategy(BaseStrategy):
                     writer.writerow({k: row.get(k, "") for k in self.TRIAL_FIELDS})
                 trial += 1
         finally:
-            timer.log_run_summary()
+            if timer is not None:
+                timer.log_run_summary()
             logger.info("Weight sorting ended after %d trials; results in %s", trial, trials_csv)

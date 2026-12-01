@@ -298,3 +298,118 @@ def test_weight_sort_trial_switches_policy_and_program(monkeypatch, tmp_path):
         i = engine.log.index(f"set_task:{task}")
         assert engine.log[i - 1] == "reset" and engine.log[i + 1] == "resume" and "pause" in engine.log[i + 2:]
     assert len(homes) == 2  # after the empty reference and after the trial
+
+
+# ---------------------------------------------------------------------- replay fallbacks (A / B)
+
+NAMES = [f"{m}.pos" for m in SO_MOTORS]
+
+
+def _clip(n: int, task: str, **offsets: float):
+    from lerobot.robots.so_follower.trajectory_replay import ReplayClip
+
+    frames = [{k: v + i * offsets.get(k.removesuffix(".pos"), 0.0) for k, v in _pos(POSE).items()} for i in range(n)]
+    return ReplayClip(frames, 30.0, task, f"test {task}")
+
+
+def test_clip_from_array_reorders_columns_and_checks_names():
+    from lerobot.robots.so_follower.trajectory_replay import clip_from_array
+
+    names = list(reversed(NAMES)) + ["extra"]
+    row = [float(POSE[n.removesuffix(".pos")]) for n in reversed(NAMES)] + [99.0]
+    clip = clip_from_array(np.array([row, row]), names, 30, "Pick up the object", "src")
+    assert clip.actions[0] == _pos(POSE) and clip.duration_s == pytest.approx(2 / 30)
+    with pytest.raises(ValueError):
+        clip_from_array(np.array([row]), names[1:], 30, "t", "src")
+
+
+def test_play_clip_approaches_then_streams_and_can_stop():
+    from lerobot.robots.so_follower.trajectory_replay import play_clip
+
+    clip = _clip(5, "t", elbow_flex=1.0)
+    robot = _FakeRobot(_pos({**POSE, "elbow_flex": 20.0}))  # 10 deg from the first frame
+    assert play_clip(robot, clip, approach_speed_deg_s=20.0) == 5
+    assert len(robot.sent) == 15 + 5  # approach (10 deg at 20 deg/s, 30 fps) + frames
+    assert robot.sent[-5:] == clip.actions
+    calls = iter([False, False, True])
+    assert play_clip(_FakeRobot(_pos(POSE)), clip, should_stop=lambda: next(calls)) == 2
+
+
+def test_replay_config_validation():
+    ok = {"weigh_session_dir": "x", "pick_source": "replay", "place_source": "replay", "replay_repo_id": "u/d",
+          "pick_episode": 0, "place_left_episode": 50, "place_right_episode": 75}
+    cfg = WeightSortStrategyConfig(**ok)
+    cfg.validate()
+    assert not cfg.uses_policy
+    assert cfg.replay_episodes() == {"pick": 0, "place_left": 50, "place_right": 75}
+    with pytest.raises(ValueError):
+        WeightSortStrategyConfig(**{**ok, "place_right_episode": -1}).validate()
+    with pytest.raises(ValueError):
+        WeightSortStrategyConfig(**{**ok, "replay_repo_id": ""}).validate()
+    with pytest.raises(ValueError):
+        WeightSortStrategyConfig(**{**ok, "pick_source": "act"}).validate()
+    b = WeightSortStrategyConfig(weigh_session_dir="x", place_source="replay", replay_repo_id="u/d",
+                                 place_left_episode=50, place_right_episode=75)
+    b.validate()
+    assert b.uses_policy and set(b.replay_episodes()) == {"place_left", "place_right"}
+
+
+def test_weight_sort_trial_without_policy(monkeypatch, tmp_path):
+    """Fallback A: replayed pick (closes and lifts), weigh, replayed place into the light bin."""
+    from threading import Event
+    from types import SimpleNamespace
+
+    import lerobot.robots.so_follower.leader_alignment as la
+    import lerobot.rollout.strategies.weight_sort as ws
+    from lerobot.robots.so_follower.dynamics.offline_recompute import build_pinocchio_context
+    from lerobot.robots.so_follower.dynamics.weigh_routine import WeighReference, WeighRoutineConfig
+
+    robot = _ArmWithGripperCurrent(_pos({**POSE, "gripper": 60.0}))
+    goals = []
+    monkeypatch.setattr(la, "read_goal_positions", lambda r: goals.append(1) or dict(r.q))
+    answers = iter(["", "80", "q"])
+    monkeypatch.setattr("builtins.input", lambda *a: next(answers))
+
+    cfg = ws.WeightSortStrategyConfig(weigh_session_dir="unused", output_dir=str(tmp_path), heavy_bin="left",
+                                      pick_source="replay", place_source="replay", replay_repo_id="u/d",
+                                      pick_episode=0, place_left_episode=1, place_right_episode=2)
+    strategy = ws.WeightSortStrategy(cfg)
+    pick = _clip(30, cfg.pick_task, shoulder_lift=-1.0, gripper=-1.0)  # lift and close to gripper 1
+    place_right = _clip(3, cfg.place_right_task, gripper=10.0)
+    strategy._clips = {"pick": pick, "place_left": _clip(3, cfg.place_left_task), "place_right": place_right}
+    strategy._reference = WeighReference([3.1, 3.3, 3.2], WeighRoutineConfig(), "pose.json", "delta_fz_slef_up", "s")
+    strategy._pin_ctx = build_pinocchio_context("so101_follower")
+    strategy._empty_means, strategy._empty_ref_trial = None, -1
+    strategy._out = tmp_path
+    readings = iter([{"fz_slef_up": 0.0}, {"fz_slef_up": 1.0}])  # empty, then a light object
+    monkeypatch.setattr(strategy, "_weigh_once", lambda: next(readings))
+    monkeypatch.setattr(strategy, "return_to_initial_position", lambda hw: True)
+
+    ctx = SimpleNamespace(runtime=SimpleNamespace(shutdown_event=Event()),
+                          hardware=SimpleNamespace(robot_wrapper=robot))
+    strategy.run(ctx)  # no engine, no interpolator, no timer
+
+    with open(tmp_path / "trials.csv", newline="") as f:
+        row = next(csv.DictReader(f))
+    assert row["pick_ok"] == "1" and row["verdict"] == "LIGHTER" and row["bin"] == "right"
+    assert robot.sent[-3:] == place_right.actions
+    assert len(goals) == 2  # pick and place both start from the servo goals
+
+
+@pytest.mark.dataset
+def test_load_replay_clip_from_dataset(tmp_path):
+    from lerobot.datasets import LeRobotDataset
+    from lerobot.robots.so_follower.trajectory_replay import load_replay_clip
+
+    features = {"action": {"dtype": "float32", "shape": (6,), "names": NAMES}}
+    ds = LeRobotDataset.create("local/replay_test", fps=30, features=features, root=tmp_path / "ds",
+                               use_videos=False)
+    for episode, task in enumerate(["Pick up the object", "Place the object in the left bin"]):
+        for i in range(4):
+            ds.add_frame({"action": np.full(6, episode * 10 + i, dtype=np.float32), "task": task})
+        ds.save_episode()
+    ds.finalize()
+
+    clip = load_replay_clip("local/replay_test", tmp_path / "ds", 1)
+    assert clip.task == "Place the object in the left bin" and clip.fps == 30
+    assert [a["elbow_flex.pos"] for a in clip.actions] == [10.0, 11.0, 12.0, 13.0]
