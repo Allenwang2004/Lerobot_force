@@ -80,6 +80,36 @@ def test_move_joints_linear_reaches_target_at_bounded_speed():
     assert np.max(np.abs(np.diff(lift))) <= 20.0 / 30.0 + 1e-9
 
 
+def test_move_from_goal_keeps_grip_and_does_not_sag():
+    """Loaded arm: measured pose sags below the goal and the gripper is blocked open by the object."""
+    goal = _pos({**POSE, "gripper": 20.0})
+    robot = _FakeRobot(_pos({**POSE, "shoulder_lift": -18.0, "gripper": 30.0}))  # measured
+    target = _pos({**POSE, "elbow_flex": 40.0, "gripper": 0.0})
+    move_joints_linear(robot, target, speed_per_s=20.0, fps=30.0, start=goal, immediate=["gripper.pos"])
+    first = robot.sent[0]
+    assert first["gripper.pos"] == 0.0  # closes harder at once, never looser than the goal (20)
+    assert first["shoulder_lift.pos"] == pytest.approx(-20.0)  # continues from the goal, not the sagged -18
+    assert all(a["gripper.pos"] == 0.0 for a in robot.sent)
+    assert len(robot.sent) == 15  # 10 deg of elbow at 20 deg/s, 30 fps; the gripper does not set the duration
+
+
+def test_read_goal_positions_unwraps_and_reads_goal_register():
+    from types import SimpleNamespace
+
+    from lerobot.robots.so_follower.leader_alignment import read_goal_positions
+
+    reads = []
+
+    class _Bus:
+        def sync_read(self, register, num_retry=0):
+            reads.append((register, num_retry))
+            return dict(POSE)
+
+    inner = SimpleNamespace(bus=_Bus(), config=SimpleNamespace(num_read_retries=3))
+    assert read_goal_positions(SimpleNamespace(inner=inner)) == _pos(POSE)
+    assert reads == [("Goal_Position", 3)]
+
+
 def test_alignment_gripper_is_one_sided():
     follower = _pos(POSE)
     more_closed = _pos({**POSE, "gripper": 0.0})

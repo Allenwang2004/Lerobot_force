@@ -244,8 +244,13 @@ class WeightSortStrategy(BaseStrategy):
     # ------------------------------------------------------------------ program phases
 
     def _weigh_once(self) -> dict[str, float]:
+        from lerobot.robots.so_follower.leader_alignment import read_goal_positions
+
         self._weigh_pipeline.reset()  # the estimator was not fed during the policy phase
-        self._routine.move_to(self._weigh_pose)
+        # Start from the last commanded goal, not the measured pose: the gap is what holds the arm up
+        # and squeezes the object. The gripper goes straight to the closing target (never looser).
+        start = read_goal_positions(self._routine.robot)
+        self._routine.move_to(self._weigh_pose, start=start, gripper_immediate=True)
         return self._routine.run(self._weigh_pose).means
 
     def _measure_empty(self, ctx: RolloutContext, trial: int) -> None:

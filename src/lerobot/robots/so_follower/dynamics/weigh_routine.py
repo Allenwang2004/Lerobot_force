@@ -304,17 +304,22 @@ class WeighRoutine:
     def _send(self, q_deg: np.ndarray) -> None:
         self.robot.send_action({f"{m}.pos": float(v) for m, v in zip(self.motor_names, q_deg, strict=True)})
 
-    def move_to(self, q_target_deg: np.ndarray) -> None:
+    def move_to(
+        self, q_target_deg: np.ndarray, start: dict[str, float] | None = None, gripper_immediate: bool = False
+    ) -> None:
         """Linear joint-space move at ``approach_speed_deg_s`` (largest joint sets the duration).
 
-        The gripper (0-100 range, not degrees) is limited by the same number per second. The
-        estimator is fed every step so it is converged when the strokes start.
+        The gripper (0-100 range, not degrees) is limited by the same number per second, unless
+        ``gripper_immediate`` commands it at its target from the first step. ``start`` defaults to
+        the measured positions (see ``move_joints_linear``). The estimator is fed every step so it
+        is converged when the strokes start.
         """
         from lerobot.robots.so_follower.leader_alignment import move_joints_linear
 
         target = {f"{m}.pos": float(v) for m, v in zip(self.motor_names, q_target_deg, strict=True)}
         move_joints_linear(
-            self.robot, target, speed_per_s=self.cfg.approach_speed_deg_s, fps=self.cfg.fps, on_step=self.read
+            self.robot, target, speed_per_s=self.cfg.approach_speed_deg_s, fps=self.cfg.fps, on_step=self.read,
+            start=start, immediate=("gripper.pos",) if gripper_immediate else (),
         )
 
     def run(self, q_bottom_deg: np.ndarray) -> WeighRunResult:
