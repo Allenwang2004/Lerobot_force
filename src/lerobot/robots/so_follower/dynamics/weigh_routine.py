@@ -1,4 +1,4 @@
-"""Scripted weighing motion for a held payload (TODO_weight_sorting.md, phase A).
+"""Scripted weighing motion for a held payload (docs/project/TODO_weight_sorting.md, phase A).
 
 E032 showed that a payload is invisible while the arm is still (the gearbox holds the
 load) and that hand-teleoperated up/down strokes give a biased, direction-dependent and

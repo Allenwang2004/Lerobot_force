@@ -1,6 +1,6 @@
 # E032 — Payload visibility on orange_robot
 
-Data and figures for `EXPERIMENT_JOURNAL.md` E032 (2026-11-30, SO-101 follower `orange_robot`
+Data and figures for `docs/project/EXPERIMENT_JOURNAL.md` E032 (2026-11-30, SO-101 follower `orange_robot`
 on Jetson Thor, EKF estimator, `--use_static_gate=false`, item 123.5 g).
 
 ## Datasets (LeRobot v3 format, no video, 30 Hz, 1 episode each)

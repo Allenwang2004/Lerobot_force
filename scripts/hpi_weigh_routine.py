@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Scripted weighing on the SO-101 follower (TODO_weight_sorting.md A1 + A2, validation in E033).
+"""Scripted weighing on the SO-101 follower (docs/project/TODO_weight_sorting.md A1 + A2, validation in E033).
 
 Only the follower is connected (no leader), so the script never fights a teleoperator.
 

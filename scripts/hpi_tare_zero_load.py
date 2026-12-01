@@ -3,7 +3,7 @@
 
 With an EMPTY gripper the true external torque is zero — whatever the estimator
 reports is the residual gravity/friction model error (the constant ~−11 g
-weight-equivalent offset documented in EXPERIMENT_JOURNAL_ARCH.md E030). This
+weight-equivalent offset documented in docs/project/EXPERIMENT_JOURNAL_ARCH.md E030). This
 script replays an empty-gripper recording through the estimator, averages the
 per-joint τ_ext, and stores it as ``{robot_id}_tau_ext_tare.json`` next to the
 friction calibration. ``TorqueEstimatorProcessorStep`` auto-loads and subtracts

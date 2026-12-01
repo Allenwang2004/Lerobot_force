@@ -7,7 +7,7 @@
 #  Hub target       : ecappiell/hpi_wiping
 #
 #  Usage:
-#    bash record_wiping.sh            # run all 20 sessions sequentially
+#    bash scripts/record_wiping.sh    # run all 20 sessions sequentially
 #    OR copy-paste individual blocks  # run a single session in isolation
 #
 #  Keyboard controls during recording (lerobot-record):

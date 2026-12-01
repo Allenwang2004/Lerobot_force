@@ -2644,7 +2644,7 @@ Record the `hpi_wiping` dataset for the whiteboard-erasing task. This is the fir
 
 ### Recording script
 
-`record_wiping.sh` (project root) — key design decisions:
+`scripts/record_wiping.sh` (project root until 2026-12-01) — key design decisions:
 
 - **Auto-resume** by file count (`data/chunk-000/*.parquet` count), not episode count. File-count is robust to partial sessions (an Esc mid-session still creates a file, so the next run skips past it correctly). Episode-count based detection gave wrong `START_SESSION` when session 6 was partial.
 - **Per-session banner** shows shape, colour, episode range (e.g. "episodes 13, 14 and 15 of 60"), and consistency checklist before each `lerobot-record` call.

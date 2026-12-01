@@ -116,7 +116,7 @@ class EKFConfig:
 def _resolve_static_gate(use_static_gate: bool | None, dynamics_model: Any, tag: str) -> bool:
     """Resolve the static-gate setting; None = auto from the active calibration.
 
-    The calibration study (EXPERIMENT_JOURNAL_ARCH.md E030) showed the static
+    The calibration study (docs/project/EXPERIMENT_JOURNAL_ARCH.md E030) showed the static
     gate's standstill absorption scales with load through the κ·N term: it helps
     κ=0 calibrations (URDF defaults / free-space-only) but injects a
     load-dependent bias with an identifiable κ. Auto: gate OFF when the active

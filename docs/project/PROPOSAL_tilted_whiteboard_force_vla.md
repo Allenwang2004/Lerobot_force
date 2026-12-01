@@ -1,9 +1,9 @@
 # Proposal：用夾爪座標估計力判斷接觸，並接進 GR00T（SO-101 新手臂 `my_arm_002`）
 
 > **狀態**：草稿 v0.4（2026-11-27）。v0.2 縮小範圍；v0.3 加回主實驗（只做擦拭、只用看過的角度）；v0.4 記錄上機前已完成的程式（N1、N4、N11、N12、N14、N14a），並修正 `press_axis_sign` 的預設值。
-> **工作紀錄**：`WORKLOG_2026-11-27.md`；所有程式改動存在 `n1_n4_n14_changes.patch`（repo 不是 git）。
+> **工作紀錄**：`WORKLOG_2026-11-27.md`；程式改動在 git 裡（branch `groot-n1.5`）。
 > **Repo**：`/Users/coconut/Lerobot`（LeRobot 0.5.2 改版，`motor_load_estimation` 基礎分支）
-> **相關文件**：`EXPERIMENT_JOURNAL.md`（E001–E028）、`EXPERIMENT_JOURNAL_ARCH.md`（E029–E030）、`wiping_data_collection.md`、`new_arm_defaults.patch`
+> **相關文件**：`EXPERIMENT_JOURNAL.md`（E001–E028）、`EXPERIMENT_JOURNAL_ARCH.md`（E029–E030）、`wiping_data_collection.md`
 >
 > **標記**：【現有】可以直接用 ·【小改】現有程式要改一點 ·【新寫】還沒有，要寫 ·【已完成】上機前已寫好並通過單元測試（尚未上實機）。
 > 編號沿用 v0.1 的 N 編號，方便對照。
@@ -205,9 +205,9 @@ lerobot-record --robot.type=so101_follower --robot.port=$FOLLOWER_PORT --robot.i
 **任務**：擦掉斜板上的白板筆墨跡。
 
 **步驟**
-1. 【已完成 N11】`record_tilted_board.sh`：條件迴圈是「角度（0／30／50）× 墨跡顏色（4 色）」，共 12 個 session。
+1. 【已完成 N11】`scripts/record_tilted_board.sh`：條件迴圈是「角度（0／30／50）× 墨跡顏色（4 色）」，共 12 個 session。
    ```bash
-   EPS_PER_CONDITION=<每格條數> CONTACT_ON_N=<門檻> ./record_tilted_board.sh
+   EPS_PER_CONDITION=<每格條數> CONTACT_ON_N=<門檻> ./scripts/record_tilted_board.sh
    ```
    - 需要的環境變數：`HF_USER`、`DATA_ROOT`、`ROBOT_ID`、`FOLLOWER_PORT`、`LEADER_PORT`、`CAMS`、`EPS_PER_CONDITION`。
    - 資料集：`$HF_USER/tilted_wipe_$ROBOT_ID`，放在 `$DATA_ROOT/tilted_wipe_$ROBOT_ID`。
@@ -332,7 +332,7 @@ lerobot-rollout --robot.type=so101_follower --robot.port=$FOLLOWER_PORT --robot.
 - **驗收**：單元測試已通過（`test_contact_detector.py`）；上機後，Rerun 上的狀態要跟畫線的時段一致，空中段沒有誤觸。
 
 ### N11 斜板錄資料腳本【已完成】
-- **檔案**：`record_tilted_board.sh`（參考 `record_wiping.sh` 的 session／resume 架構）。
+- **檔案**：`scripts/record_tilted_board.sh`（參考 `scripts/record_wiping.sh` 的 session／resume 架構）。
 - **內容**：條件迴圈「角度（0／30／50）× 墨跡顏色」；`--dataset.root` 用絕對路徑；`--dataset.single_task` 用英文指令加 tag（如 `ang:30 col:blue`）。`--dataset.tags` 只記整個資料集的標籤，不能用來分辨每一條的條件。
 
 ### N12 拿掉條件 tag【已完成，併進 builder】
@@ -417,7 +417,7 @@ lerobot-rollout --robot.type=so101_follower --robot.port=$FOLLOWER_PORT --robot.
 - **Mac 開發環境**：建好 conda 環境 `lerobot`（pinocchio 3.9.0、rerun 0.26.2、pytest）。
 
 - **補上 SO-101 URDF**：來源 TheRobotStudio/SO-ARM100 的 `Simulation/SO101/`，commit `141aea7`，放在 `src/lerobot/robots/so_follower/SOARM101/SO101/`。用 Pinocchio 驗證過關節名稱、`gripper_frame_link` 及其 +z 方向。
-- **換掉舊手臂的預設值**：15 個檔案裡的 `my_arm_001` 換成 `my_arm_002`；6 支校正／驗證腳本的舊資料集預設值改成必填。改動存在 `new_arm_defaults.patch`（還原：`patch -R -p1 < new_arm_defaults.patch`）。
+- **換掉舊手臂的預設值**：15 個檔案裡的 `my_arm_001` 換成 `my_arm_002`；6 支校正／驗證腳本的舊資料集預設值改成必填。改動已包含在 git commit `9b1ec57` 裡。
 - **馬達電壓**：確認是 12 V 版，`motor_parameters.py` 不用改。
 
 ---
