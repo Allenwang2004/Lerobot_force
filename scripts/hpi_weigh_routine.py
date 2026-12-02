@@ -10,10 +10,13 @@ Only the follower is connected (no leader), so the script never fights a teleope
 
 2) Measure. Every run goes to <output_dir>/<session>/<timestamp>_<label>/ and adds one row to
    <output_dir>/<session>/summary.csv. Labels with a meaning:
-     empty     gripper closed on nothing; the reference every other run is compared with
-     baseline  the reference item (repeat >= 2 times; 5 recommended)
-     anything else is an item; once the session has an empty run and >= 2 baseline runs it
-     is classified HEAVIER / LIGHTER / UNSURE (baseline mean +- n_sigma * sd)
+     empty      gripper closed on nothing; the reference every other run is compared with
+     baseline   the reference item (repeat >= 2 times; 5 recommended). With heavy_ref it is the
+                LIGHT reference
+     heavy_ref  optional HEAVY reference item (>= 2 times). With >= 2 baseline and >= 2 heavy_ref
+                runs, items are sorted at the midpoint of the two means: HEAVIER / LIGHTER, no UNSURE
+     anything else is an item; with only baseline runs it is classified HEAVIER / LIGHTER / UNSURE
+     (baseline mean +- n_sigma * sd)
 
     PYTHONPATH=$(pwd)/src python scripts/hpi_weigh_routine.py measure \\
         --robot_port /dev/ttyACM0 --robot_id orange_robot --pose_file weigh_pose_orange_robot.json \\
@@ -42,9 +45,12 @@ import numpy as np
 from lerobot.robots.so_follower.dynamics.weigh_routine import (
     ARM_JOINTS,
     FEATURES,
+    HEAVY_REF_LABEL,
     WeighRoutine,
     WeighRoutineConfig,
     classify_against_baseline,
+    classify_two_references,
+    reference_separation,
 )
 
 logger = logging.getLogger("hpi_weigh_routine")
@@ -230,12 +236,26 @@ def cmd_measure(args: argparse.Namespace) -> None:
                     "  ".join(f"{k} {row[f'delta_{k}']:+.3f}" for k in result.means))
         key = f"delta_{args.classify_feature}_up"
         baseline = [float(r[key]) for r in history if r["label"] == "baseline" and r.get(key, "") != ""]
-        if args.label not in ("baseline",) and len(baseline) >= 2:
+        heavy = [float(r[key]) for r in history if r["label"] == HEAVY_REF_LABEL and r.get(key, "") != ""]
+        is_reference = args.label in ("baseline", HEAVY_REF_LABEL)
+        # Reference runs: report how far apart the two references are once both have >= 2 runs.
+        light_now = baseline + ([row[key]] if args.label == "baseline" else [])
+        heavy_now = heavy + ([row[key]] if args.label == HEAVY_REF_LABEL else [])
+        if len(light_now) >= 2 and len(heavy_now) >= 2:
+            sep = reference_separation(light_now, heavy_now)
+            logger.info("References on %s: light %+.3f N (n=%d), heavy %+.3f N (n=%d), threshold %+.3f N, "
+                        "pooled sd %.3f N, separation %.1f sd", key, sep["light_mean"], len(light_now),
+                        sep["heavy_mean"], len(heavy_now), sep["threshold"], sep["pooled_sd"], sep["separation_sd"])
+        if not is_reference and len(baseline) >= 2 and len(heavy) >= 2:
+            v = classify_two_references(row[key], baseline, heavy)
+            row.update(verdict=v.label, z_score=round(v.z_score, 2), classify_feature=key)
+            logger.info("VERDICT: %s  (%+.1f pooled sd from the midpoint on %s)", v.label, v.z_score, key)
+        elif not is_reference and len(baseline) >= 2:
             v = classify_against_baseline(row[key], baseline, args.n_sigma)
             row.update(verdict=v.label, z_score=round(v.z_score, 2), classify_feature=key)
             logger.info("VERDICT: %s  (%+.1f baseline sd on %s, %d baseline runs)", v.label, v.z_score, key,
                         len(baseline))
-        elif args.label != "baseline":
+        elif not is_reference:
             logger.info("No verdict: need >= 2 baseline runs in this session (have %d)", len(baseline))
     elif args.label != "empty":
         logger.warning("No empty run in session %s yet; record --label empty first", args.session)

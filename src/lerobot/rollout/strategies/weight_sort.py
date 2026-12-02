@@ -32,7 +32,7 @@ import logging
 import os
 import subprocess
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -82,7 +82,10 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
     place_source: str = "policy"
     replay_repo_id: str = ""  # dataset holding the episodes to replay, e.g. <user>/weight_sort
     replay_root: str | None = None
-    pick_episode: int = -1
+    pick_episode: int = -1  # the same pick clip for every trial
+    # One pick clip per trial, in order (e.g. a stack of boxes, top to bottom: trial i replays
+    # pick_episodes[i]); the run ends after the last one. Use instead of pick_episode.
+    pick_episodes: list[int] = field(default_factory=list)
     place_left_episode: int = -1
     place_right_episode: int = -1
     replay_approach_speed_deg_s: float = 20.0  # move to the clip's first frame at this speed
@@ -94,11 +97,19 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
     def uses_policy(self) -> bool:
         return "policy" in (self.pick_source, self.place_source)
 
+    def pick_clip_name(self, trial: int) -> str:
+        """Clip replayed by the pick phase of ``trial``: ``pick`` or ``pick_<trial>`` (pick_episodes)."""
+        return f"pick_{trial}" if self.pick_episodes else "pick"
+
     def replay_episodes(self) -> dict[str, int]:
-        """Episode index per replayed phase: ``pick``, ``place_left``, ``place_right``."""
+        """Episode index per replayed clip: ``pick`` (or ``pick_0``, ``pick_1``, ... with
+        ``pick_episodes``), ``place_left``, ``place_right``."""
         episodes = {}
         if self.pick_source == "replay":
-            episodes["pick"] = self.pick_episode
+            if self.pick_episodes:
+                episodes.update({f"pick_{i}": e for i, e in enumerate(self.pick_episodes)})
+            else:
+                episodes["pick"] = self.pick_episode
         if self.place_source == "replay":
             episodes["place_left"] = self.place_left_episode
             episodes["place_right"] = self.place_right_episode
@@ -115,6 +126,13 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
         for name in ("pick_source", "place_source"):
             if getattr(self, name) not in SOURCES:
                 raise ValueError(f"--strategy.{name} must be one of {SOURCES}")
+        if self.pick_episodes:
+            if self.pick_source != "replay":
+                raise ValueError("--strategy.pick_episodes needs --strategy.pick_source=replay")
+            if self.pick_episode >= 0:
+                raise ValueError("Set either --strategy.pick_episode or --strategy.pick_episodes, not both")
+            if any(e < 0 for e in self.pick_episodes):
+                raise ValueError(f"--strategy.pick_episodes must be episode indices >= 0, got {self.pick_episodes}")
         episodes = self.replay_episodes()
         if episodes and not self.replay_repo_id:
             raise ValueError("--strategy.replay_repo_id is required when a phase is replayed")
@@ -179,7 +197,7 @@ class WeightSortStrategy(BaseStrategy):
 
     TRIAL_FIELDS = [
         "trial", "wall_time", "label", "true_mass_g", "pick_ok", "pick_s", "weigh_attempts",
-        "verdict", "z_score", "decided", "bin", "delta", "empty_ref_trial", "place_task",
+        "verdict", "z_score", "decided", "bin", "delta", "empty_ref_trial", "place_task", "pick_clip",
     ]
 
     def setup(self, ctx: RolloutContext) -> None:
@@ -231,6 +249,14 @@ class WeightSortStrategy(BaseStrategy):
         self._empty_ref_trial = -1
         logger.info("Weight sorting: %d baseline runs from %s; output %s",
                     len(self._reference.baseline_deltas), cfg.weigh_session_dir, self._out)
+        if self._reference.two_references:
+            from lerobot.robots.so_follower.dynamics.weigh_routine import reference_separation
+
+            sep = reference_separation(self._reference.baseline_deltas, self._reference.heavy_deltas)
+            logger.info("Two references (light %d runs, heavy %d runs): light %+.3f N, heavy %+.3f N, "
+                        "threshold %+.3f N, separation %.1f pooled sd -- sorted at the midpoint, no UNSURE",
+                        len(self._reference.baseline_deltas), len(self._reference.heavy_deltas),
+                        sep["light_mean"], sep["heavy_mean"], sep["threshold"], sep["separation_sd"])
 
         if cfg.uses_policy:
             self._init_engine(ctx)
@@ -243,8 +269,9 @@ class WeightSortStrategy(BaseStrategy):
         clips = {}
         for name, episode in cfg.replay_episodes().items():
             clip = load_replay_clip(cfg.replay_repo_id, cfg.replay_root, episode)
-            if expected[name] not in clip.task:
-                raise ValueError(f"{clip.source} has task {clip.task!r}, expected {expected[name]!r} for {name}")
+            phase = "pick" if name.startswith("pick") else name  # pick_0, pick_1, ... are pick clips
+            if expected[phase] not in clip.task:
+                raise ValueError(f"{clip.source} has task {clip.task!r}, expected {expected[phase]!r} for {name}")
             clips[name] = clip
         return clips
 
@@ -312,8 +339,8 @@ class WeightSortStrategy(BaseStrategy):
             should_stop=ctx.runtime.shutdown_event.is_set,
         )
 
-    def _pick(self, ctx: RolloutContext, timer: CycleTimer | None) -> tuple[bool, float]:
-        """Pick phase; returns (grasped and lifted, seconds)."""
+    def _pick(self, ctx: RolloutContext, timer: CycleTimer | None, trial: int = 0) -> tuple[bool, float]:
+        """Pick phase; returns (grasped and lifted, seconds). Replay uses the trial's pick clip."""
         cfg = self.config
         if cfg.pick_source == "policy":
             assert timer is not None
@@ -321,7 +348,7 @@ class WeightSortStrategy(BaseStrategy):
         robot = ctx.hardware.robot_wrapper
         start = time.perf_counter()
         z0 = self._tcp_z(robot.get_observation())
-        self._play(ctx, "pick")
+        self._play(ctx, cfg.pick_clip_name(trial))
         obs = robot.get_observation()
         lifted = self._tcp_z(obs) - z0 >= cfg.lift_min_m
         squeezing = float(obs["gripper.current_raw"]) > cfg.holding_min_gripper_current
@@ -356,16 +383,18 @@ class WeightSortStrategy(BaseStrategy):
         self.return_to_initial_position(ctx.hardware)
 
     def _classify(self) -> tuple[Any, float, int]:
-        """Weigh the held object; returns (Verdict, delta N, attempts)."""
-        from lerobot.robots.so_follower.dynamics.weigh_routine import classify_against_baseline
+        """Weigh the held object; returns (Verdict, delta N, attempts).
 
+        With two references (light ``baseline`` + ``heavy_ref``) the verdict is never UNSURE, so one
+        weighing suffices; with one baseline an UNSURE verdict is re-weighed up to max_weigh_attempts.
+        """
         assert self._empty_means is not None
         mean_key = self._reference.feature_key.removeprefix("delta_")
         verdict, delta = None, float("nan")
         for attempt in range(1, self.config.max_weigh_attempts + 1):
             means = self._weigh_once()
             delta = means[mean_key] - self._empty_means[mean_key]
-            verdict = classify_against_baseline(delta, self._reference.baseline_deltas, self.config.n_sigma)
+            verdict = self._reference.classify(delta, self.config.n_sigma)
             logger.info("Weighing %d: %s %+.3f N -> %s (%+.1f sd)", attempt, mean_key, delta, verdict.label,
                         verdict.z_score)
             if verdict.label != "UNSURE":
@@ -390,20 +419,28 @@ class WeightSortStrategy(BaseStrategy):
             while not ctx.runtime.shutdown_event.is_set():
                 if cfg.n_trials and trial >= cfg.n_trials:
                     break
+                n_picks = len(cfg.pick_episodes) if cfg.pick_source == "replay" else 0
+                if n_picks and trial >= n_picks:
+                    logger.info("All %d pick episodes used (%s); stopping", n_picks, cfg.pick_episodes)
+                    break
                 if self._empty_means is None or trial - self._empty_ref_trial >= cfg.empty_reference_every:
                     self._measure_empty(ctx, trial)
-                answer = input(f"[trial {trial}] Put ONE object on the table. Enter its label or mass in g "
+                pick_clip = self._clips[cfg.pick_clip_name(trial)].source if cfg.pick_source == "replay" else ""
+                where = (f"pick {trial + 1}/{n_picks} replays {pick_clip}" if n_picks
+                         else "Put ONE object on the table")
+                answer = input(f"[trial {trial}] {where}. Enter its label or mass in g "
                                "(optional), Enter to start, q to quit: ").strip()
                 if answer.lower() == "q":
                     break
                 row: dict[str, Any] = {"trial": trial, "wall_time": datetime.now().isoformat(timespec="seconds"),
-                                       "label": answer, "empty_ref_trial": self._empty_ref_trial}
+                                       "label": answer, "empty_ref_trial": self._empty_ref_trial,
+                                       "pick_clip": pick_clip}
                 try:
                     row["true_mass_g"] = float(answer)
                 except ValueError:
                     row["true_mass_g"] = ""
 
-                grasped, pick_s = self._pick(ctx, timer)
+                grasped, pick_s = self._pick(ctx, timer, trial)
                 row.update(pick_ok=int(grasped), pick_s=round(pick_s, 2))
                 if not grasped:
                     logger.warning("Pick failed (no grasp + lift within %.0f s)", cfg.pick_timeout_s)

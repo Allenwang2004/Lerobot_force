@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -194,6 +195,35 @@ def test_load_weigh_reference(tmp_path):
         load_weigh_reference(tmp_path)
 
 
+def test_load_weigh_reference_with_heavy_reference(tmp_path):
+    from lerobot.robots.so_follower.dynamics.weigh_routine import load_weigh_reference
+
+    def write(rows):
+        with open(tmp_path / "summary.csv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+    rows = [
+        {"run_id": "r0_empty", "label": "empty", "delta_fz_slef_up": ""},
+        {"run_id": "r1_baseline", "label": "baseline", "delta_fz_slef_up": "1.0"},
+        {"run_id": "r2_heavy_ref", "label": "heavy_ref", "delta_fz_slef_up": "2.0"},
+        {"run_id": "r3_baseline", "label": "baseline", "delta_fz_slef_up": "1.1"},
+        {"run_id": "r4_heavy_ref", "label": "heavy_ref", "delta_fz_slef_up": "2.2"},
+    ]
+    write(rows)
+    (tmp_path / "r3_baseline").mkdir()
+    (tmp_path / "r3_baseline" / "config.json").write_text(json.dumps({
+        "args": {"pose_file": "weigh_pose.json"}, "routine": {"n_strokes": 4}}))
+    ref = load_weigh_reference(tmp_path)
+    assert ref.baseline_deltas == [1.0, 1.1] and ref.heavy_deltas == [2.0, 2.2]
+    assert ref.two_references
+
+    write([r for r in rows if r["run_id"] != "r4_heavy_ref"])  # a single heavy run is an error
+    with pytest.raises(ValueError):
+        load_weigh_reference(tmp_path)
+
+
 class _FakeEngine:
     def __init__(self):
         self.task = ""
@@ -354,6 +384,52 @@ def test_replay_config_validation():
     assert b.uses_policy and set(b.replay_episodes()) == {"place_left", "place_right"}
 
 
+def test_scripted_sort_cli_replays_both_phases_with_strategy_flags():
+    """Regression: any --strategy.* flag made draccus rebuild the strategy from the class defaults
+    (pick/place source = policy), so the replay-only script refused to start."""
+    import importlib.util
+
+    import draccus
+
+    path = Path(__file__).parents[3] / "scripts" / "hpi_sort_by_weight_scripted.py"
+    spec = importlib.util.spec_from_file_location("hpi_sort_by_weight_scripted", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    args = ["--robot.type=so101_follower", "--robot.port=/dev/null", "--robot.id=orange_robot",
+            "--strategy.weigh_session_dir=s", "--strategy.heavy_bin=right", "--strategy.replay_repo_id=u/d",
+            "--strategy.pick_episode=0", "--strategy.place_left_episode=2", "--strategy.place_right_episode=3"]
+    cfg = draccus.parse(module.ScriptedSortConfig, args=args)
+    assert cfg.strategy.uses_policy  # what draccus hands over
+    strategy = module.replay_only(cfg.strategy)
+    assert not strategy.uses_policy
+    strategy.validate()
+    assert strategy.replay_episodes() == {"pick": 0, "place_left": 2, "place_right": 3}
+    assert strategy.heavy_bin == "right"
+
+    # A stack of boxes: one pick clip per level, given as a list on the command line.
+    stack = [a for a in args if not a.startswith("--strategy.pick_episode=")] + ["--strategy.pick_episodes=[0,4,5,6]"]
+    strategy = module.replay_only(draccus.parse(module.ScriptedSortConfig, args=stack).strategy)
+    strategy.validate()
+    assert strategy.pick_episodes == [0, 4, 5, 6]
+    assert strategy.replay_episodes() == {"pick_0": 0, "pick_1": 4, "pick_2": 5, "pick_3": 6,
+                                          "place_left": 2, "place_right": 3}
+    assert [strategy.pick_clip_name(t) for t in range(4)] == ["pick_0", "pick_1", "pick_2", "pick_3"]
+
+
+def test_pick_episodes_config_validation():
+    ok = {"weigh_session_dir": "x", "pick_source": "replay", "place_source": "replay", "replay_repo_id": "u/d",
+          "place_left_episode": 2, "place_right_episode": 3, "pick_episodes": [0, 4]}
+    WeightSortStrategyConfig(**ok).validate()
+    with pytest.raises(ValueError, match="not both"):
+        WeightSortStrategyConfig(**{**ok, "pick_episode": 0}).validate()
+    with pytest.raises(ValueError, match=">= 0"):
+        WeightSortStrategyConfig(**{**ok, "pick_episodes": [0, -1]}).validate()
+    with pytest.raises(ValueError, match="pick_source=replay"):
+        WeightSortStrategyConfig(**{**ok, "pick_source": "policy"}).validate()
+    assert WeightSortStrategyConfig(**{**ok, "pick_episodes": []}).pick_clip_name(3) == "pick"
+
+
 def test_weight_sort_trial_without_policy(monkeypatch, tmp_path):
     """Fallback A: replayed pick (closes and lifts), weigh, replayed place into the light bin."""
     from threading import Event
@@ -396,6 +472,99 @@ def test_weight_sort_trial_without_policy(monkeypatch, tmp_path):
     assert len(goals) == 2  # pick and place both start from the servo goals
 
 
+def test_weight_sort_two_references_weighs_once_and_never_unsure(monkeypatch, tmp_path):
+    """30 g / 50 g case: the light item reads at the light mean. One baseline would call that UNSURE
+    and re-weigh; two references sort it LIGHTER on the first weighing (heavy bin = right -> left)."""
+    from threading import Event
+    from types import SimpleNamespace
+
+    import lerobot.robots.so_follower.leader_alignment as la
+    import lerobot.rollout.strategies.weight_sort as ws
+    from lerobot.robots.so_follower.dynamics.offline_recompute import build_pinocchio_context
+    from lerobot.robots.so_follower.dynamics.weigh_routine import WeighReference, WeighRoutineConfig
+
+    robot = _ArmWithGripperCurrent(_pos({**POSE, "gripper": 60.0}))
+    monkeypatch.setattr(la, "read_goal_positions", lambda r: dict(r.q))
+    answers = iter(["", "30", "q"])
+    monkeypatch.setattr("builtins.input", lambda *a: next(answers))
+
+    cfg = ws.WeightSortStrategyConfig(weigh_session_dir="unused", output_dir=str(tmp_path), heavy_bin="right",
+                                      pick_source="replay", place_source="replay", replay_repo_id="u/d",
+                                      pick_episode=0, place_left_episode=2, place_right_episode=3)
+    strategy = ws.WeightSortStrategy(cfg)
+    pick = _clip(30, cfg.pick_task, shoulder_lift=-1.0, gripper=-1.0)
+    place_left = _clip(3, cfg.place_left_task, gripper=10.0)
+    strategy._clips = {"pick": pick, "place_left": place_left, "place_right": _clip(3, cfg.place_right_task)}
+    strategy._reference = WeighReference([0.9, 1.0, 1.1], WeighRoutineConfig(), "pose.json", "delta_fz_slef_up",
+                                         "s", heavy_deltas=[1.9, 2.0, 2.1])
+    strategy._pin_ctx = build_pinocchio_context("so101_follower")
+    strategy._empty_means, strategy._empty_ref_trial = None, -1
+    strategy._out = tmp_path
+    # empty, then exactly the light mean; a second weighing would exhaust the iterator
+    readings = iter([{"fz_slef_up": 0.0}, {"fz_slef_up": 1.0}])
+    monkeypatch.setattr(strategy, "_weigh_once", lambda: next(readings))
+    monkeypatch.setattr(strategy, "return_to_initial_position", lambda hw: True)
+
+    ctx = SimpleNamespace(runtime=SimpleNamespace(shutdown_event=Event()),
+                          hardware=SimpleNamespace(robot_wrapper=robot))
+    strategy.run(ctx)
+
+    with open(tmp_path / "trials.csv", newline="") as f:
+        row = next(csv.DictReader(f))
+    assert row["verdict"] == "LIGHTER" and row["decided"] == "LIGHTER" and row["bin"] == "left"
+    assert robot.sent[-3:] == place_left.actions
+
+
+def test_weight_sort_stack_replays_one_pick_clip_per_level_then_stops(monkeypatch, tmp_path):
+    """Stack of 3 boxes: trial i replays pick clip i (top to bottom), each box is weighed and placed,
+    and the run ends after the last pick clip without a 'q'."""
+    from threading import Event
+    from types import SimpleNamespace
+
+    import lerobot.robots.so_follower.leader_alignment as la
+    import lerobot.rollout.strategies.weight_sort as ws
+    from lerobot.robots.so_follower.dynamics.offline_recompute import build_pinocchio_context
+    from lerobot.robots.so_follower.dynamics.weigh_routine import WeighReference, WeighRoutineConfig
+    from lerobot.robots.so_follower.trajectory_replay import ReplayClip
+
+    robot = _ArmWithGripperCurrent(_pos({**POSE, "gripper": 60.0}))
+    monkeypatch.setattr(la, "read_goal_positions", lambda r: dict(r.q))
+    answers = iter(["", "30", "50", "30"])  # empty reference, then one prompt per trial; no "q"
+    monkeypatch.setattr("builtins.input", lambda *a: next(answers))
+
+    cfg = ws.WeightSortStrategyConfig(weigh_session_dir="unused", output_dir=str(tmp_path), heavy_bin="right",
+                                      pick_source="replay", place_source="replay", replay_repo_id="u/d",
+                                      pick_episodes=[0, 4, 5], place_left_episode=2, place_right_episode=3)
+    cfg.validate()
+    strategy = ws.WeightSortStrategy(cfg)
+    lift = _clip(30, cfg.pick_task, shoulder_lift=-1.0, gripper=-1.0)
+    strategy._clips = {f"pick_{i}": ReplayClip(lift.actions, 30.0, cfg.pick_task, f"level {i}") for i in range(3)}
+    strategy._clips.update(place_left=_clip(3, cfg.place_left_task, gripper=10.0),
+                           place_right=_clip(3, cfg.place_right_task, gripper=10.0))
+    strategy._reference = WeighReference([0.9, 1.0, 1.1], WeighRoutineConfig(), "pose.json", "delta_fz_slef_up",
+                                         "s", heavy_deltas=[1.9, 2.0, 2.1])
+    strategy._pin_ctx = build_pinocchio_context("so101_follower")
+    strategy._empty_means, strategy._empty_ref_trial = None, -1
+    strategy._out = tmp_path
+    readings = iter([{"fz_slef_up": v} for v in (0.0, 1.0, 2.0, 1.0)])  # empty, light, heavy, light
+    monkeypatch.setattr(strategy, "_weigh_once", lambda: next(readings))
+    monkeypatch.setattr(strategy, "return_to_initial_position", lambda hw: True)
+    played = []
+    original_play = strategy._play
+    monkeypatch.setattr(strategy, "_play", lambda ctx, name: played.append(name) or original_play(ctx, name))
+
+    ctx = SimpleNamespace(runtime=SimpleNamespace(shutdown_event=Event()),
+                          hardware=SimpleNamespace(robot_wrapper=robot))
+    strategy.run(ctx)
+
+    assert played == ["pick_0", "place_left", "pick_1", "place_right", "pick_2", "place_left"]
+    with open(tmp_path / "trials.csv", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["pick_clip"] for r in rows] == ["level 0", "level 1", "level 2"]
+    assert [r["bin"] for r in rows] == ["left", "right", "left"]
+    assert all(r["pick_ok"] == "1" for r in rows)
+
+
 @pytest.mark.dataset
 def test_load_replay_clip_from_dataset(tmp_path):
     from lerobot.datasets import LeRobotDataset
@@ -413,3 +582,26 @@ def test_load_replay_clip_from_dataset(tmp_path):
     clip = load_replay_clip("local/replay_test", tmp_path / "ds", 1)
     assert clip.task == "Place the object in the left bin" and clip.fps == 30
     assert [a["elbow_flex.pos"] for a in clip.actions] == [10.0, 11.0, 12.0, 13.0]
+
+
+@pytest.mark.dataset
+def test_load_replay_clip_expands_home_and_rejects_missing_root(tmp_path, monkeypatch):
+    """Regression: --strategy.replay_root=~/... reaches the program unexpanded; it then fell back
+    to the Hub and failed with a 404 for the local repo id."""
+    from lerobot.datasets import LeRobotDataset
+    from lerobot.robots.so_follower.trajectory_replay import load_replay_clip
+
+    features = {"action": {"dtype": "float32", "shape": (6,), "names": NAMES}}
+    ds = LeRobotDataset.create("local/replay_home", fps=30, features=features,
+                               root=tmp_path / "datasets" / "replay_home", use_videos=False)
+    for i in range(3):
+        ds.add_frame({"action": np.full(6, i, dtype=np.float32), "task": "Pick up the object"})
+    ds.save_episode()
+    ds.finalize()
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    clip = load_replay_clip("local/replay_home", "~/datasets/replay_home", 0)
+    assert clip.task == "Pick up the object" and len(clip.actions) == 3
+
+    with pytest.raises(FileNotFoundError, match="replay_root"):
+        load_replay_clip("local/replay_home", "~/datasets/does_not_exist", 0)

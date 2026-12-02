@@ -63,10 +63,22 @@ def clip_from_array(actions: np.ndarray, names: list[str], fps: float, task: str
 
 
 def load_replay_clip(repo_id: str, root: str | Path | None, episode: int) -> ReplayClip:
-    """Action sequence of one episode of a LeRobot dataset (videos are not downloaded)."""
+    """Action sequence of one episode of a LeRobot dataset (videos are not downloaded).
+
+    ``root`` is a local dataset folder; a leading ``~`` is expanded (the shell does not expand it
+    inside ``--flag=~/path``). A ``root`` that does not exist is an error instead of a silent fall
+    back to downloading ``repo_id`` from the Hub. ``root=None`` uses the Hub / default cache.
+    """
     from lerobot.datasets import LeRobotDataset
     from lerobot.utils.constants import ACTION
 
+    if root is not None:
+        root = Path(root).expanduser()
+        if not (root / "meta" / "info.json").is_file():
+            raise FileNotFoundError(
+                f"No LeRobot dataset at {root} (missing meta/info.json). Check --strategy.replay_root; "
+                "use $HOME instead of ~ if the path is not expanded"
+            )
     dataset = LeRobotDataset(repo_id, root=root, episodes=[episode], download_videos=False)
     column = dataset.select_columns(ACTION)
     actions = np.stack([np.asarray(column[i][ACTION], dtype=float) for i in range(len(column))])

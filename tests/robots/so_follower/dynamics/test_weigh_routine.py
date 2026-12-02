@@ -16,10 +16,13 @@ from lerobot.robots.so_follower.dynamics.weigh_routine import (
     PHASE_DOWN,
     PHASE_HOLD,
     PHASE_UP,
+    WeighReference,
     WeighRoutine,
     WeighRoutineConfig,
     build_stroke_trajectory,
     classify_against_baseline,
+    classify_two_references,
+    reference_separation,
     run_means,
     summarize_strokes,
     vertical_force_from_joints,
@@ -82,6 +85,37 @@ def test_classify_against_baseline():
     assert classify_against_baseline(3.1, base).label == "UNSURE"
     with pytest.raises(ValueError):
         classify_against_baseline(3.0, [3.0])
+
+
+def test_classify_two_references_sorts_at_the_midpoint():
+    light, heavy = [0.9, 1.0, 1.1], [1.9, 2.0, 2.1]  # means 1.0 / 2.0, pooled sd 0.1, threshold 1.5
+    # A reading at the light mean is UNSURE against one baseline but LIGHTER between two references.
+    assert classify_against_baseline(1.0, light).label == "UNSURE"
+    assert classify_two_references(1.0, light, heavy).label == "LIGHTER"
+    v = classify_two_references(1.6, light, heavy)
+    assert v.label == "HEAVIER" and v.z_score == pytest.approx(1.0)
+    assert classify_two_references(1.4, light, heavy).label == "LIGHTER"
+    assert all(classify_two_references(x, light, heavy).label == "LIGHTER" for x in light)
+    assert all(classify_two_references(x, light, heavy).label == "HEAVIER" for x in heavy)
+
+    sep = reference_separation(light, heavy)
+    assert sep["threshold"] == pytest.approx(1.5)
+    assert sep["pooled_sd"] == pytest.approx(0.1)
+    assert sep["separation_sd"] == pytest.approx(10.0)
+
+    with pytest.raises(ValueError):  # heavy reference not above the light one
+        classify_two_references(1.0, heavy, light)
+    with pytest.raises(ValueError):  # fewer than 2 runs of a reference
+        classify_two_references(1.0, light, [2.0])
+
+
+def test_weigh_reference_classify_dispatches():
+    one = WeighReference([0.9, 1.0, 1.1], WeighRoutineConfig(), "pose.json", "delta_fz_slef_up", "s")
+    two = WeighReference([0.9, 1.0, 1.1], WeighRoutineConfig(), "pose.json", "delta_fz_slef_up", "s",
+                         heavy_deltas=[1.9, 2.0, 2.1])
+    assert not one.two_references and two.two_references
+    assert one.classify(1.0).label == "UNSURE"
+    assert two.classify(1.0).label == "LIGHTER"
 
 
 class _FakeRobot:

@@ -147,9 +147,11 @@ lerobot-teleoperate \
 ## 7. 秤重 A 階段：E033 校正實驗（不需要模型）
 
 ### 7.1 準備
-- [ ] 一樣的有蓋容器 2–3 個，料理秤
-- [ ] 配重：0（空夾爪）、約 50、100、150、200、300 g。**裝滿**或用沙、鋼珠，避免水晃動
-- [ ] 重量先控制在 300 g 以內（E025：夾爪馬達曾經過載）
+**2026-12-02 修改：只有 30 g 和 50 g 兩個重量**（原本 0／50／100／150／200／300 g）。兩者只差 20 g，比 E032 的雜訊小，很可能分不出來；這一節先當可行性測試。細節和沒通過時的備案見 `TODO_weight_sorting.md` A3。
+
+- [ ] 一樣的有蓋容器 2 個（選做的 80 g 用第 3 個），料理秤
+- [ ] 30 g、50 g 各放進一個容器，**固定不會晃**；用秤量「容器 + 重量」的實際值
+- [ ] 選做：30 g + 50 g 放同一個容器（約 80 g），多一個點看線性
 
 ### 7.2 存秤重姿勢（一次就好）
 
@@ -172,26 +174,39 @@ python scripts/hpi_weigh_routine.py measure \
 
 ### 7.4 E033 正式量測
 
-每個 session 先量 `empty`，再量 `baseline`（建議用 123.5 g 那個物品）5 次，然後各重量各 5 次，**順序打亂**（E028 發熱）。每 10 次左右再量一次 `empty`。
+先量 `empty`，然後 30 g 和 50 g **各 10 次、順序打亂**（E028 發熱）。每 10 次左右再量一次 `empty`。
 
+30 g 用 `--label baseline`（輕的參考），50 g 用 `--label heavy_ref`（重的參考）。兩者都量到 2 次以上後，每量一次參考，腳本會印出兩者的平均、中間值門檻和分開程度（`separation`，以標準差為單位，越大越好分）。分類時用中間值門檻，不會有 UNSURE。
+
+先產生量測順序並存下來，照著做：
 ```bash
 S=e033_$(date +%Y%m%d)
-python scripts/hpi_weigh_routine.py measure ... --session $S --label empty
-python scripts/hpi_weigh_routine.py measure ... --session $S --label baseline --true_mass_g 123.5   # x5
-python scripts/hpi_weigh_routine.py measure ... --session $S --label m200 --true_mass_g 200.0       # 各重量 x5，順序打亂
+mkdir -p outputs/weigh_routine/$S
+python -c "import random; s=['baseline']*10+['heavy_ref']*10; random.shuffle(s); print('\n'.join(f'{i}: {w}' for i, w in enumerate(s)))" \
+  | tee outputs/weigh_routine/$S/order.txt
+```
+
+```bash
+python scripts/hpi_weigh_routine.py measure ... --session $S --label empty                         # 開始時、之後每 10 次
+python scripts/hpi_weigh_routine.py measure ... --session $S --label baseline --true_mass_g <30 g 實測>
+python scripts/hpi_weigh_routine.py measure ... --session $S --label heavy_ref --true_mass_g <50 g 實測>
+python scripts/hpi_weigh_routine.py measure ... --session $S --label m80      --true_mass_g <實測>   # 選做，x5
 ```
 （`...` = `--robot_port /dev/ttyACM0 --robot_id orange_robot --pose_file weigh_pose_orange_robot.json`）
+
+20 次加上 empty，每次約 1 分鐘，大約 30–40 分鐘。
 
 - [ ] 結果在 `outputs/weigh_routine/$S/`：每次一個資料夾（frames.csv、strokes.csv、config.json），加上 `summary.csv`
 - [ ] 每次量測記下開始時間；能的話記馬達溫度
 - [ ] 分析（可以把 `summary.csv` 給我）：
-  - `delta_fz_slef_up` 和 `delta_fz_up` 對真實重量是不是線性
-  - 每個重量 5 次的標準差
-  - 兩個重量分得開所需的最小差距
-- [ ] 決定分類用哪個特徵、標準重量和門檻，寫進 journal E033
+  - 30 g、50 g 各自的平均和標準差（`delta_fz_slef_up`、`delta_fz_up`）
+  - 兩者分布有沒有重疊；用中間值當門檻時各自的正確率
+  - 依標準差推算：要穩定分開，兩個重量至少要差多少
+- [ ] 決定分類用哪個特徵和門檻，寫進 journal E033
 
 ### 7.5 A 階段通過條件（TODO_weight_sorting.md）
-- [ ] 基準 123.5 g 和約 250 g 的物品，各 5 次都分類正確，而且分布不重疊
+- [ ] 30 g 和 50 g 各 10 次，用中間值當門檻，**各自至少 9／10 正確**，而且分布不重疊
+- [ ] 沒通過：照 `TODO_weight_sorting.md` A3 的備案（增加秤重次數／行程 → 換差距大的組合 → 改成「有沒有東西」）；**決定之前不要進 §8 錄示範**，因為放置示範要用哪兩個容器取決於這裡
 
 ## 8. 錄 GR00T 示範資料（A 階段通過後）
 
@@ -362,7 +377,7 @@ lerobot-rollout \
 3. 換成「Place the object in the left/right bin」，模型從秤重姿勢放置 15 秒
 4. 回起始姿勢，等下一個物品
 
-**開始前**（每天、每次開機都要）：用 `hpi_weigh_routine.py` 量一個新 session：`empty` 一次、`baseline` 5 次。分類腳本會沿用這個 session 的秤重姿勢和動作參數；空手參考則在分類開始時和每 10 輪自動重量一次（會提示你確認夾爪是空的）。
+**開始前**（每天、每次開機都要）：用 `hpi_weigh_routine.py` 量一個新 session：`empty` 一次、`baseline` 5 次（輕的那個，例如 30 g）。只有兩個重量時，重的那個（例如 50 g）也要用 `--label heavy_ref` 量 ≥ 2 次（建議 5 次），分類才會用中間值門檻；只有 `baseline` 的話，輕的物品會落在 UNSURE、被重秤後依正負號隨機分邊。分類腳本會沿用這個 session 的秤重姿勢和動作參數；空手參考則在分類開始時和每 10 輪自動重量一次（會提示你確認夾爪是空的）。
 
 ```bash
 python scripts/hpi_sort_by_weight.py \
@@ -467,3 +482,5 @@ python scripts/hpi_sort_by_weight.py \
 ## 12. 還沒決定的事
 
 - 每條的實際秒數：§8.1 是估計值，第一條錄完後依實際動作時間調整 `--dataset.episode_time_s`
+- 分類用哪兩個重量（2026-12-02 起只有 30 g、50 g）：等 §7.5 的結果決定；分不開的話改用備案的組合
+- ~~分類規則改成「兩個參考的中間值門檻」~~：2026-12-02 已實作（`--label heavy_ref`）
