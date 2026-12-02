@@ -1,0 +1,2 @@
+trial,wall_time,label,true_mass_g,pick_ok,pick_s,weigh_attempts,verdict,z_score,decided,bin,delta,empty_ref_trial,place_task,pick_clip
+0,2026-12-02T12:29:58,,,0,29.6,,,,,,,0,,local/weight_sort_replay episode 0

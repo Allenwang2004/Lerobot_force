@@ -1,0 +1,53 @@
+{
+  "args": {
+    "cmd": "measure",
+    "robot_port": "/dev/ttyACM0",
+    "robot_id": "orange_robot",
+    "pose_file": "weigh_pose_orange_robot.json",
+    "max_relative_target_deg": 10.0,
+    "session": "e033_20261202",
+    "label": "heavy_ref",
+    "true_mass_g": 50.0,
+    "output_dir": "outputs/weigh_routine",
+    "gripper_mode": "close",
+    "gripper_open_pos": 60.0,
+    "gripper_close_pos": 0.0,
+    "holding_min_gripper_current": 10.0,
+    "release": true,
+    "use_static_gate": false,
+    "classify_feature": "fz_slef",
+    "n_sigma": 2.0,
+    "stroke_height_m": 0.1,
+    "stroke_duration_s": 1.5,
+    "n_strokes": 3,
+    "hold_s": 0.5,
+    "edge_s": 0.25,
+    "approach_speed_deg_s": 20.0,
+    "func": "<function cmd_measure at 0xfffca7d9b740>"
+  },
+  "routine": {
+    "stroke_height_m": 0.1,
+    "stroke_duration_s": 1.5,
+    "n_strokes": 3,
+    "hold_s": 0.5,
+    "edge_s": 0.25,
+    "warmup_s": 2.0,
+    "approach_speed_deg_s": 20.0,
+    "fps": 30.0,
+    "ik_max_iter": 50,
+    "ik_tol_m": 0.0001
+  },
+  "estimator": {
+    "estimation_method": "ekf",
+    "use_static_gate": false
+  },
+  "git_commit": "e8589e16f779887f642d8ca720a3adec505d2386",
+  "pose_deg": {
+    "shoulder_pan": -38.37362637362637,
+    "shoulder_lift": -1.8021978021978022,
+    "elbow_flex": 63.252747252747255,
+    "wrist_flex": -44.35164835164835,
+    "wrist_roll": 90.76923076923077,
+    "gripper": 0.0
+  }
+}

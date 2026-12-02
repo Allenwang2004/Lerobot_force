@@ -1,0 +1,63 @@
+{
+  "strategy": {
+    "weigh_session_dir": "outputs/weigh_routine/e033_20261202",
+    "classify_feature": "fz_slef",
+    "n_sigma": 2.0,
+    "max_weigh_attempts": 2,
+    "heavy_bin": "right",
+    "gripper_close_pos": 0.0,
+    "holding_min_gripper_current": 10.0,
+    "empty_reference_every": 10,
+    "pick_task": "Pick up the object",
+    "place_left_task": "Place the object in the left bin",
+    "place_right_task": "Place the object in the right bin",
+    "pick_timeout_s": 30.0,
+    "grasp_hold_s": 0.5,
+    "lift_min_m": 0.03,
+    "place_duration_s": 15.0,
+    "pick_source": "replay",
+    "place_source": "replay",
+    "replay_repo_id": "local/weight_sort_replay",
+    "replay_root": "~/datasets/weight_sort_replay",
+    "pick_episode": 0,
+    "place_left_episode": 2,
+    "place_right_episode": 3,
+    "replay_approach_speed_deg_s": 20.0,
+    "n_trials": 0,
+    "output_dir": "outputs/weight_sort"
+  },
+  "policy_path": "",
+  "replay_clips": {
+    "pick": "local/weight_sort_replay episode 0",
+    "place_left": "local/weight_sort_replay episode 2",
+    "place_right": "local/weight_sort_replay episode 3"
+  },
+  "weigh_reference": {
+    "baseline_deltas": [
+      0.651,
+      0.7696,
+      0.6656
+    ],
+    "routine": {
+      "stroke_height_m": 0.1,
+      "stroke_duration_s": 1.5,
+      "n_strokes": 3,
+      "hold_s": 0.5,
+      "edge_s": 0.25,
+      "warmup_s": 2.0,
+      "approach_speed_deg_s": 20.0,
+      "fps": 30.0,
+      "ik_max_iter": 50,
+      "ik_tol_m": 0.0001
+    },
+    "pose_file": "weigh_pose_orange_robot.json",
+    "feature_key": "delta_fz_slef_up",
+    "session_dir": "outputs/weigh_routine/e033_20261202",
+    "heavy_deltas": [
+      0.9383,
+      0.9282,
+      0.9633
+    ]
+  },
+  "git_commit": "e8589e16f779887f642d8ca720a3adec505d2386"
+}
