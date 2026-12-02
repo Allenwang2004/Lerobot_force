@@ -224,15 +224,76 @@ def classify_against_baseline(item_delta: float, baseline_deltas: list[float], n
     return Verdict("HEAVIER" if z > 0 else "LIGHTER", float(z))
 
 
+# Session label of the heavy reference item. With it, ``baseline`` is the light reference and an
+# item is sorted by the midpoint between the two (``classify_two_references``).
+HEAVY_REF_LABEL = "heavy_ref"
+
+
+def pooled_sd(a: list[float], b: list[float]) -> float:
+    """Pooled sample standard deviation of two groups (each >= 2 values)."""
+    na, nb = len(a), len(b)
+    va, vb = float(np.var(a, ddof=1)), float(np.var(b, ddof=1))
+    return float(np.sqrt(((na - 1) * va + (nb - 1) * vb) / (na + nb - 2)))
+
+
+def classify_two_references(item_delta: float, light_deltas: list[float], heavy_deltas: list[float]) -> Verdict:
+    """Sort one reading between a light and a heavy reference item: no UNSURE band.
+
+    The threshold is the midpoint of the two reference means. ``z_score`` is the distance from that
+    threshold in pooled reference standard deviations (sign = side, size = confidence).
+
+    Args:
+        item_delta: the item's (loaded - empty) feature, N.
+        light_deltas: >= 2 runs of the light reference (session label ``baseline``), N.
+        heavy_deltas: >= 2 runs of the heavy reference (session label ``heavy_ref``), N.
+    """
+    if len(light_deltas) < 2 or len(heavy_deltas) < 2:
+        raise ValueError("Need at least 2 runs of each reference item to estimate their spread")
+    light, heavy = float(np.mean(light_deltas)), float(np.mean(heavy_deltas))
+    if heavy <= light:
+        raise ValueError(
+            f"Heavy reference mean {heavy:+.3f} N is not above the light reference mean {light:+.3f} N; "
+            "the force does not separate them with this feature"
+        )
+    threshold = 0.5 * (light + heavy)
+    sd = pooled_sd(light_deltas, heavy_deltas)
+    z = (item_delta - threshold) / sd if sd > 0 else np.sign(item_delta - threshold) * np.inf
+    return Verdict("HEAVIER" if item_delta > threshold else "LIGHTER", float(z))
+
+
+def reference_separation(light_deltas: list[float], heavy_deltas: list[float]) -> dict[str, float]:
+    """How well two references separate: means, midpoint threshold, pooled sd, and
+    ``separation_sd`` = (heavy mean - light mean) / pooled sd (larger is easier to sort)."""
+    light, heavy = float(np.mean(light_deltas)), float(np.mean(heavy_deltas))
+    sd = pooled_sd(light_deltas, heavy_deltas)
+    return {"light_mean": light, "heavy_mean": heavy, "threshold": 0.5 * (light + heavy), "pooled_sd": sd,
+            "separation_sd": (heavy - light) / sd if sd > 0 else float("inf")}
+
+
 @dataclass
 class WeighReference:
-    """Baseline-item readings and the motion they were taken with (one weighing session)."""
+    """Reference-item readings and the motion they were taken with (one weighing session).
 
-    baseline_deltas: list[float]  # (loaded - empty) of the baseline item, one per run, N
+    ``baseline_deltas`` alone: compare against one item with an UNSURE band. With
+    ``heavy_deltas`` too, ``baseline`` is the light reference and items are sorted at the midpoint.
+    """
+
+    baseline_deltas: list[float]  # (loaded - empty) of the baseline (light) item, one per run, N
     routine: WeighRoutineConfig  # motion of those runs; later weighings must use the same
     pose_file: str  # weigh pose of those runs
     feature_key: str  # e.g. "delta_fz_slef_up"
     session_dir: str
+    heavy_deltas: list[float] = field(default_factory=list)  # heavy reference runs (label heavy_ref), N
+
+    @property
+    def two_references(self) -> bool:
+        return len(self.heavy_deltas) >= 2
+
+    def classify(self, item_delta: float, n_sigma: float = 2.0) -> Verdict:
+        """Midpoint between the two references when there are two, else baseline +- n_sigma."""
+        if self.two_references:
+            return classify_two_references(item_delta, self.baseline_deltas, self.heavy_deltas)
+        return classify_against_baseline(item_delta, self.baseline_deltas, n_sigma)
 
 
 def load_weigh_reference(session_dir: str | Path, feature: str = "fz_slef") -> WeighReference:
@@ -254,6 +315,9 @@ def load_weigh_reference(session_dir: str | Path, feature: str = "fz_slef") -> W
             f"{session}/summary.csv has {len(baseline)} baseline runs with {key}; need >= 2 "
             "(record an empty run, then the baseline item, in that session)"
         )
+    heavy = [r for r in rows if r["label"] == HEAVY_REF_LABEL and r.get(key, "") != ""]
+    if len(heavy) == 1:
+        raise ValueError(f"{session}/summary.csv has 1 {HEAVY_REF_LABEL} run; need >= 2 (or none)")
     run_cfg = json.loads((session / baseline[-1]["run_id"] / "config.json").read_text())
     fields = WeighRoutineConfig.__dataclass_fields__
     routine = WeighRoutineConfig(**{k: v for k, v in run_cfg["routine"].items() if k in fields})
@@ -263,6 +327,7 @@ def load_weigh_reference(session_dir: str | Path, feature: str = "fz_slef") -> W
         pose_file=str(run_cfg["args"]["pose_file"]),
         feature_key=key,
         session_dir=str(session),
+        heavy_deltas=[float(r[key]) for r in heavy],
     )
 
 

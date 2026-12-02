@@ -13,6 +13,11 @@ placed where it was in the replayed pick episode.
       --strategy.replay_repo_id=<hf user>/weight_sort --strategy.replay_root=~/datasets/weight_sort \\
       --strategy.pick_episode=<i> --strategy.place_left_episode=<j> --strategy.place_right_episode=<k>
 
+For a stack of objects (one pick clip per level), give the pick clips in order instead of
+--strategy.pick_episode; trial i replays the i-th one and the run ends after the last:
+
+      --strategy.pick_episodes='[0,4,5,6]'
+
 The arm returns to where it was at connect before the program exits (also on Ctrl+C), then
 torque is released, so start with the arm resting in its home pose.
 """
@@ -41,10 +46,21 @@ class ScriptedSortConfig:
     )
 
 
+def replay_only(strategy: WeightSortStrategyConfig) -> WeightSortStrategyConfig:
+    """Force both phases to replay.
+
+    The default factory above is not enough: as soon as any ``--strategy.*`` flag is given, draccus
+    rebuilds the strategy config from the class defaults (``pick_source = place_source = "policy"``).
+    """
+    if "policy" in (strategy.pick_source, strategy.place_source):
+        logger.info("This script replays both phases: pick_source and place_source set to 'replay'")
+    strategy.pick_source = strategy.place_source = "replay"
+    return strategy
+
+
 @parser.wrap()
 def sort_scripted(cfg: ScriptedSortConfig) -> None:
-    if cfg.strategy.uses_policy:
-        raise ValueError("This script replays both phases; use scripts/hpi_sort_by_weight.py to run a policy")
+    replay_only(cfg.strategy)
     robot = make_robot_from_config(cfg.robot)
     robot.connect()
     wrapper = ThreadSafeRobot(robot)
