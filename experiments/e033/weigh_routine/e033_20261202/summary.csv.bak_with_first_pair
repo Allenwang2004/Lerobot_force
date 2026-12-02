@@ -1,0 +1,10 @@
+run_id,wall_time,label,true_mass_g,pose_file,fz_up,fz_down,fz_slef_up,fz_slef_down,empty_ref_run,delta_fz_up,delta_fz_down,delta_fz_slef_up,delta_fz_slef_down,gripper_current_mean,verdict,z_score,classify_feature
+20261202_114432_empty,2026-12-02T11:45:10,empty,,weigh_pose_orange_robot.json,-2.0806,1.0624,-0.6734,0.4778,,,,,,7.67,,,
+20261202_114600_baseline,2026-12-02T11:46:27,baseline,30.0,weigh_pose_orange_robot.json,-0.6851,1.0206,0.2465,0.8949,20261202_114432_empty,1.3955,-0.0418,0.9199,0.4171,113.13,,,
+20261202_114652_heavy_ref,2026-12-02T11:47:22,heavy_ref,50.0,weigh_pose_orange_robot.json,-1.0656,1.149,0.0393,0.8853,20261202_114432_empty,1.015,0.0866,0.7127,0.4075,111.73,,,
+20261202_114923_baseline,2026-12-02T11:49:50,baseline,30.0,weigh_pose_orange_robot.json,-1.0848,1.0817,-0.0224,0.7598,20261202_114432_empty,0.9958,0.0193,0.651,0.282,110.0,,,
+20261202_115002_heavy_ref,2026-12-02T11:50:27,heavy_ref,50.0,weigh_pose_orange_robot.json,-0.6479,1.0179,0.2649,0.8483,20261202_114432_empty,1.4327,-0.0445,0.9383,0.3705,109.47,,,
+20261202_115035_baseline,2026-12-02T11:51:01,baseline,30.0,weigh_pose_orange_robot.json,-0.9415,1.1126,0.0962,0.7977,20261202_114432_empty,1.1391,0.0502,0.7696,0.3199,105.47,,,
+20261202_115109_heavy_ref,2026-12-02T11:51:33,heavy_ref,50.0,weigh_pose_orange_robot.json,-0.6467,1.0334,0.2548,0.846,20261202_114432_empty,1.4339,-0.029,0.9282,0.3682,110.0,,,
+20261202_115143_baseline,2026-12-02T11:52:05,baseline,30.0,weigh_pose_orange_robot.json,-0.9877,1.0739,-0.0078,0.721,20261202_114432_empty,1.0929,0.0115,0.6656,0.2432,105.6,,,
+20261202_115212_heavy_ref,2026-12-02T11:52:36,heavy_ref,50.0,weigh_pose_orange_robot.json,-0.4842,1.0132,0.2899,0.8244,20261202_114432_empty,1.5964,-0.0492,0.9633,0.3466,106.8,,,

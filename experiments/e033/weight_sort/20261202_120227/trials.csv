@@ -1,0 +1,2 @@
+trial,wall_time,label,true_mass_g,pick_ok,pick_s,weigh_attempts,verdict,z_score,decided,bin,delta,empty_ref_trial,place_task
+0,2026-12-02T12:03:19,,,1,21.8,1,HEAVIER,0.17,HEAVIER,right,0.8272,0,Place the object in the right bin

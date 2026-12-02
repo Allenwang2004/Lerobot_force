@@ -1,0 +1,12 @@
+{
+  "robot_id": "orange_robot",
+  "saved": "2026-12-02T11:15:13.708354",
+  "joints_deg": {
+    "shoulder_pan": -38.37362637362637,
+    "shoulder_lift": -1.8021978021978022,
+    "elbow_flex": 63.252747252747255,
+    "wrist_flex": -44.35164835164835,
+    "wrist_roll": 90.76923076923077,
+    "gripper": 2.7553763440860215
+  }
+}
