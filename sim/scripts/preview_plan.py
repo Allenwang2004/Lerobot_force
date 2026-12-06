@@ -47,6 +47,7 @@ def build_timeline(layout: TaskLayout, planner: Planner, stack_masses: list[floa
                 }
             )
 
+    done = []
     for t in session_schedule(layout, stack_masses):
         pick = planner.pick(layout.stack_grasp_point(t.n_left_in_stack), start=q)
         for seg in pick.segments:
@@ -72,9 +73,16 @@ def build_timeline(layout: TaskLayout, planner: Planner, stack_masses: list[floa
                 t.box,
             )
         task = f"Place the object in the {t.side} bin"
-        place = planner.place(layout.zone_place_point(t.side, t.n_already_in_zone), start=q, task=task)
+        in_zone = {side: sum(1 for d in done if d.side == side) for side in SIDES}
+        place = planner.place(
+            layout.zone_place_point(t.side, t.n_already_in_zone),
+            start=q,
+            task=task,
+            clear_z=layout.clear_tcp_z(t.n_left_in_stack - 1, in_zone),
+        )
+        done.append(t)
         for seg in place.segments:
-            held = t.box if seg.name in ("start", "to_hover", "lower") else None
+            held = t.box if seg.name in ("start", "rise", "to_hover", "lower") else None
             event = (
                 {"release": t.box, "side": t.side, "level": t.n_already_in_zone}
                 if seg.name == "open"

@@ -187,18 +187,35 @@ class Planner:
         return m
 
     def place(
-        self, release_point: np.ndarray, start: np.ndarray, task: str, rest: np.ndarray = REST_POSE_REAL
+        self,
+        release_point: np.ndarray,
+        start: np.ndarray,
+        task: str,
+        rest: np.ndarray = REST_POSE_REAL,
+        clear_z: float | None = None,
     ) -> Motion:
         """Place the held box so its body centre ends at ``release_point`` (URDF base frame, m).
 
         ``release_point`` is where the TCP must be when the jaw opens; in simulation pass the box
         target corrected by the measured box-to-TCP offset.
+
+        ``clear_z`` (m): lowest TCP height at which the held box passes over everything on the
+        table (see ``TaskLayout.clear_tcp_z``). If the start is below it, the box is first lifted
+        straight up to it, carried across at that height and lowered straight onto the zone.
+        Without it the transit is a plain joint move, which can sweep through the stack.
         """
         cfg = self.cfg
         xy = release_point[:2]
         release = release_point + np.array([0.0, 0.0, cfg.place_clearance_m])
         hover = release + np.array([0.0, 0.0, cfg.place_hover_m])
+        if clear_z is not None:
+            hover[2] = max(hover[2], clear_z)
         start = np.asarray(start, dtype=float)
+        rise = None
+        if clear_z is not None:
+            p0 = self.kin.fk(np.deg2rad(start[:5]))[:3, 3]
+            if p0[2] < clear_z:
+                rise = (p0, np.array([p0[0], p0[1], clear_z]))
 
         def back_for(tilt: float) -> np.ndarray:
             return (
@@ -213,8 +230,15 @@ class Planner:
         q_hover = np.r_[self._ik(hover, np.r_[q_release, start[5]], xy, tilt), start[5]]
         m = Motion(task)
         m.segments.append(self.hold("start", start, cfg.hold_s))
-        m.segments.append(self.joint_move("to_hover", start, q_hover, cfg.transit_s))
-        m.segments.append(self.line("lower", q_hover, hover, release, start[5], cfg.approach_s, xy, tilt))
+        q = start
+        if rise is not None:
+            p0, p1 = rise
+            rise_tilt = self.choose_tilt(lambda t: [p0, p1], start, p0[:2])
+            m.segments.append(self.line("rise", start, p0, p1, start[5], cfg.lift_s, p0[:2], rise_tilt))
+            q = m.segments[-1].targets[-1]
+        m.segments.append(self.joint_move("to_hover", q, q_hover, cfg.transit_s))
+        lower_s = cfg.approach_s * max(1.0, (hover[2] - release[2]) / cfg.place_hover_m) ** 0.5
+        m.segments.append(self.line("lower", q_hover, hover, release, start[5], lower_s, xy, tilt))
         q = m.segments[-1].targets[-1]
         m.segments.append(self.gripper_move("open", q, GRIPPER_OPEN, cfg.release_s))
         q = m.segments[-1].targets[-1]

@@ -176,6 +176,7 @@ def run_session(
     rec.hold(REST_POSE_REAL, 1.0)  # let the stack settle
     q = REST_POSE_REAL.copy()
     placed: list[tuple[int, np.ndarray]] = []
+    done = []  # trials whose box is already in a zone
     for trial in session_schedule(lay, masses):
         box = order[trial.index]
         planner.cfg.time_scale = 1.0 + rng.uniform(-args.speed_jitter, args.speed_jitter)
@@ -220,8 +221,13 @@ def run_session(
         target = lay.zone_place_point(trial.side, trial.n_already_in_zone)
         release = release_point_for(planner, target, offset_tcp, WEIGH_POSE_REAL)
         try:
+            # Lift over the remaining stack and both zones before crossing to the target zone.
+            in_zone = {side: sum(1 for t in done if t.side == side) for side in ("left", "right")}
             place: Motion = planner.place(
-                release, start=WEIGH_POSE_REAL, task=f"Place the object in the {trial.side} bin"
+                release,
+                start=WEIGH_POSE_REAL,
+                task=f"Place the object in the {trial.side} bin",
+                clear_z=lay.clear_tcp_z(trial.n_left_in_stack - 1, in_zone),
             )
         except ValueError as err:
             logger.warning("session %d trial %d: no place plan (%s)", session, trial.index, err)
@@ -231,6 +237,7 @@ def run_session(
         rec.run(place.targets, place.task)
         rec.hold(REST_POSE_REAL, 0.5)
         placed.append((box, target))
+        done.append(trial)
         errors = []
         for b, tgt in placed:
             c, z_axis = body_centre(scene, b)

@@ -5,6 +5,7 @@ uv run --no-config --no-project --python 3.12 --with numpy --with pytest python 
 
 from __future__ import annotations
 
+import itertools
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from weight_sort_sim.box_usda import box_usda  # noqa: E402
+from weight_sort_sim.clearance import check_segment, obstacles  # noqa: E402
 from weight_sort_sim.kinematics import (  # noqa: E402
     REST_POSE_REAL,
     Kinematics,
@@ -117,3 +119,53 @@ def test_box_usda_has_mass_and_two_cylinders():
     text = box_usda(TaskLayout().box, 0.05)
     assert "float physics:mass = 0.05" in text
     assert text.count('def Cylinder "') == 2
+
+
+WEIGH_POSE = np.array([-38.37, -1.80, 63.25, -44.35, 90.77, 0.0])
+
+
+@pytest.mark.parametrize("order_g", sorted(set(itertools.permutations([30, 30, 50, 50]))))
+def test_session_does_not_sweep_through_boxes(planner: Planner, order_g: tuple[int, ...]):
+    """Held box and free TCP stay clear of the stack and the zones for every stack order.
+
+    The retreat is checked before the just-released box is counted: it leaves the way it came in.
+    """
+    lay, kin = TaskLayout(), planner.kin
+    q = REST_POSE_REAL.copy()
+    zones = {"left": 0, "right": 0}
+    hits = []
+    for t in session_schedule(lay, [m / 1000 for m in order_g]):
+        n = t.n_left_in_stack
+        pick = planner.pick(lay.stack_grasp_point(n), start=q)
+        for s in pick.segments:
+            if s.name == "to_pregrasp":
+                hits.append(
+                    check_segment(kin, lay, s.name, s.targets, obstacles(lay, n, zones), holding=False)
+                )
+            if s.name in ("lift", "lifted"):
+                hits.append(
+                    check_segment(kin, lay, s.name, s.targets, obstacles(lay, n - 1, zones), holding=True)
+                )
+        to_weigh = planner.program_move(pick.targets[-1], WEIGH_POSE)
+        hits.append(
+            check_segment(kin, lay, "weigh", to_weigh.targets, obstacles(lay, n - 1, zones), holding=True)
+        )
+        place = planner.place(
+            lay.zone_place_point(t.side, t.n_already_in_zone),
+            start=WEIGH_POSE,
+            task="",
+            clear_z=lay.clear_tcp_z(n - 1, zones),
+        )
+        before = obstacles(lay, n - 1, zones)
+        zones[t.side] += 1
+        after = obstacles(lay, n - 1, zones)
+        for s in place.segments:
+            if s.name in ("rise", "to_hover"):
+                hits.append(check_segment(kin, lay, s.name, s.targets, before, holding=True))
+            if s.name == "retreat":
+                hits.append(check_segment(kin, lay, s.name, s.targets, before, holding=False))
+            if s.name == "to_rest":
+                hits.append(check_segment(kin, lay, s.name, s.targets, after, holding=False))
+        q = REST_POSE_REAL.copy()
+    hits = [h for h in hits if h is not None]
+    assert not hits, [(h.segment, round(h.depth_m, 3)) for h in hits]

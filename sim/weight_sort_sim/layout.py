@@ -88,6 +88,15 @@ class TaskLayout:
             raise ValueError(f"n_left_in_stack must be 1..{self.n_boxes}")
         return self.body_centre(self.stack_xy, n_left_in_stack - 1, on_riser=True)
 
+    def clear_tcp_z(self, n_left_in_stack: int, n_in_zone: dict[str, int], margin: float = 0.02) -> float:
+        """Lowest TCP height (m) at which a held box clears the stack and both zones.
+
+        The TCP grips the middle of the body, so the held box hangs half a body height below it.
+        """
+        tops = [self.table_z + self.riser_height + n_left_in_stack * self.box.height]
+        tops += [self.table_z + n * self.box.height for n in n_in_zone.values()]
+        return max(tops) + 0.5 * self.box.body_height + margin
+
     def zone_place_point(self, side: str, n_already: int) -> np.ndarray:
         """Body centre of a box placed on top of ``n_already`` boxes in a zone."""
         return self.body_centre(self.zone_xy(side), n_already, on_riser=False)
