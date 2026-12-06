@@ -497,6 +497,7 @@ ignore = [
 "examples/**" = ["D"]
 "benchmarks/**" = ["D"]
 "scripts/**" = ["D"]
+"sim/**" = ["D"]
 "setup.py" = ["D"]
 "src/lerobot/templates/**" = ["D"]
 # Vendored from transformers; keeps its upstream docstring style so syncs stay clean.

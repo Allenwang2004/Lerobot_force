@@ -1,0 +1,119 @@
+"""Checks of the Isaac-free parts of sim/: layout, kinematics, planner, box USDA.
+
+uv run --no-config --no-project --python 3.12 --with numpy --with pytest python -m pytest sim/tests
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from weight_sort_sim.box_usda import box_usda  # noqa: E402
+from weight_sort_sim.kinematics import (  # noqa: E402
+    REST_POSE_REAL,
+    Kinematics,
+    real_to_sim,
+    sim_to_real,
+)
+from weight_sort_sim.layout import TaskLayout, random_stack, session_schedule  # noqa: E402
+from weight_sort_sim.planner import GRIPPER_OPEN, MotionConfig, Planner  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def planner() -> Planner:
+    return Planner(Kinematics("usd"), MotionConfig())
+
+
+def test_layout_matches_task_description():
+    lay = TaskLayout()
+    assert lay.stack_xy[0] == pytest.approx(0.0646 + 0.20)
+    assert lay.zone_xy("left")[1] == pytest.approx(0.10)  # robot's left is +y
+    assert lay.zone_xy("right")[1] == pytest.approx(-0.10)
+    assert lay.side_for_mass(0.050) == "right"
+    assert lay.side_for_mass(0.030) == "left"
+    # Top box body centre: riser + 3 boxes + half a body above the table.
+    assert lay.stack_grasp_point(4)[2] == pytest.approx(lay.table_z + 0.03 + 3 * 0.030 + 0.0095)
+
+
+def test_schedule_stacks_two_per_side():
+    lay = TaskLayout()
+    for seed in range(10):
+        trials = session_schedule(lay, random_stack(lay, np.random.default_rng(seed)))
+        assert [t.n_left_in_stack for t in trials] == [4, 3, 2, 1]
+        for side in ("left", "right"):
+            assert [t.n_already_in_zone for t in trials if t.side == side] == [0, 1]
+
+
+def test_urdf_fk_matches_reference_pose():
+    """FK of the rest pose, computed once with pinocchio from the same URDF (2026-12-06)."""
+    kin = Kinematics("urdf")
+    tcp = kin.fk(np.deg2rad(REST_POSE_REAL[:5]))[:3, 3]
+    np.testing.assert_allclose(tcp, [0.129221, 0.005366, -0.015852], atol=1e-6)
+
+
+def test_usd_model_differs_only_slightly():
+    q = np.deg2rad(np.array([10.0, -30.0, 60.0, -20.0, 90.0]))
+    d = np.linalg.norm(Kinematics("urdf").fk(q)[:3, 3] - Kinematics("usd").fk(q)[:3, 3])
+    assert 0.0 < d < 0.01
+
+
+def test_unit_round_trip():
+    real = np.array([-38.37, -1.8, 63.25, -44.35, 90.77, 30.0])
+    np.testing.assert_allclose(sim_to_real(real_to_sim(real)), real, atol=1e-9)
+    assert np.rad2deg(real_to_sim(np.r_[np.zeros(5), 0.0])[5]) == pytest.approx(-10.0)
+    assert np.rad2deg(real_to_sim(np.r_[np.zeros(5), 100.0])[5]) == pytest.approx(100.0)
+
+
+@pytest.mark.parametrize("n_left", [4, 3, 2, 1])
+def test_pick_reaches_every_level(planner: Planner, n_left: int):
+    lay = TaskLayout()
+    grasp = lay.stack_grasp_point(n_left)
+    motion = planner.pick(grasp)
+    names = [s.name for s in motion.segments]
+    assert names == ["start", "to_pregrasp", "approach", "close", "lift", "lifted"]
+    np.testing.assert_allclose(motion.targets[0], REST_POSE_REAL)
+    approach_end = motion.segments[2].targets[-1]
+    tcp = planner.kin.fk(np.deg2rad(approach_end[:5]))
+    assert np.linalg.norm(tcp[:3, 3] - grasp) < 0.003
+    assert tcp[2, 2] < 0  # approach axis points down (side grasp tilted down)
+    assert approach_end[5] == GRIPPER_OPEN
+    assert abs(approach_end[4] - 90.0) < 5  # wrist roll as in the real demos
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("n_already", [0, 1])
+def test_place_reaches_both_levels(planner: Planner, side: str, n_already: int):
+    lay = TaskLayout()
+    weigh = np.array([-38.37, -1.80, 63.25, -44.35, 90.77, 0.0])
+    motion = planner.place(
+        lay.zone_place_point(side, n_already), start=weigh, task=f"Place the object in the {side} bin"
+    )
+    np.testing.assert_allclose(motion.targets[0], weigh)
+    np.testing.assert_allclose(motion.targets[-1], REST_POSE_REAL)
+    assert [s.name for s in motion.segments] == [
+        "start",
+        "to_hover",
+        "lower",
+        "open",
+        "retreat",
+        "to_rest",
+        "rest",
+    ]
+
+
+def test_motions_are_smooth(planner: Planner):
+    motion = planner.pick(TaskLayout().stack_grasp_point(4))
+    arm_step = np.abs(np.diff(motion.targets[:, :5], axis=0)).max()
+    # deg per frame at 30 fps; the E033 teleoperated episodes peak at 1.7-5.0
+    assert arm_step < 3.0
+
+
+def test_box_usda_has_mass_and_two_cylinders():
+    text = box_usda(TaskLayout().box, 0.05)
+    assert "float physics:mass = 0.05" in text
+    assert text.count('def Cylinder "') == 2
