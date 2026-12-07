@@ -14,7 +14,7 @@
 | 任務形式 | 4 顆盒子疊在一起，一次拿最上面的，放到左右兩區、每區最多疊 2 顆 | 桌上一次只放一個物品，放進箱子 | 照模擬（實機擺設配合模擬，2026-12-07 決定） |
 | 輕重放哪邊 | 重（50 g）放右、輕（30 g）放左 | 輕重隨機分到左右，只靠指令決定 | 照模擬：重放右、輕放左（`--weight_sort.heavy_bin=right`）。盒子裡的豆子看得到，量不同的話模型可能從外觀學到捷徑，要注意 |
 | 每顆的夾取起點 | 第 1 顆從休息姿勢；第 2–4 顆從上一次放完的「準備夾取位置」 | 固定的起始姿勢 | 用遙控錄時，起點就是上一條結束時手臂的位置，見 §3 |
-| 秤重姿勢的手腕 | 手腕轉到相機朝上（wrist_roll −90°） | E033 的姿勢（wrist_roll 約 +91°） | 重新存一個 −90° 的姿勢檔，見 §2 |
+| 秤重姿勢的手腕 | 手腕轉到相機朝上（wrist_roll −90°） | E033 的姿勢（wrist_roll 約 +91°） | 照模擬，姿勢檔已做好：`sim/weigh_pose_camup_orange_robot.json`，見 §2 |
 | 資料欄位 | `observation.state` 6 維（6 個關節角度） | 124 維（角度、電流、負載、速度）加 `observation.hpi` 力估計 9 維 | 錄的時候全部存（分類器要用力的資料）；訓練用的資料集由 §6 的腳本轉成 6 個關節角度（B1 再加 2 維），和模擬、部署時一樣 |
 | 一條 episode 的內容 | 一顆盒子：夾取 → 程式移到秤重姿勢、秤重 → 放置（2026-12-07 起） | 夾取、放置分開錄 | 照模擬，一顆盒子一條（2026-12-08 決定），見 §3 |
 
@@ -44,14 +44,14 @@ hf auth whoami                                                   # 要能上傳�
 lerobot-find-cameras opencv                                       # 確認 front、wrist 的 index_or_path
 ```
 
-**秤重姿勢檔（一次就好）**：模擬的秤重姿勢是 E033 的姿勢，但手腕轉到相機朝上（wrist_roll −90°）。
-用 `THOR_TODO.md` §7.2 的方法存一個新的姿勢檔 `weigh_pose_camup_orange_robot.json`：手臂擺到 E033 的姿勢，只把手腕轉到相機朝上。
-存完打開檔案，確認 `wrist_roll` 接近 −90，其他關節和 `experiments/e033/weigh_pose_orange_robot.json` 接近。
+**秤重姿勢檔：直接用模擬的值，不用自己擺。** `sim/weigh_pose_camup_orange_robot.json` 就是模擬用的秤重姿勢
+（`sim/scripts/generate_demos.py` 的 `WEIGH_POSE_REAL`）：E033 的姿勢（`experiments/e033/weigh_pose_orange_robot.json`），
+只把 wrist_roll 從 +90.8° 轉到 −90°（夾爪相機朝上）。關節角度用的是 orange_robot 的校正，所以模擬和實機是同一個姿勢。
+夾爪的值不會用到（秤重時維持夾住時的指令；空夾爪秤重時夾到 0）。
 
-```bash
-python scripts/hpi_weigh_routine.py set_pose \
-  --robot_port /dev/ttyACM0 --robot_id orange_robot --pose_file weigh_pose_camup_orange_robot.json
-```
+- 第一次用之前，空手（不夾東西）讓手臂慢慢移過去看一次：手腕轉到 −90° 時線材不能被拉扯、相機要朝上。
+  有問題就停下來告訴我，不要自己改檔案（模擬要跟著改）。
+- 機器人換過校正（重新 `lerobot-calibrate`）的話，這個姿勢要重新確認。
 
 ## 3. 錄什麼：一顆盒子一條整段 episode
 
@@ -86,7 +86,7 @@ lerobot-record \
   --robot.cameras="{ front: {type: opencv, index_or_path: <front>, width: 640, height: 480, fps: 30, fourcc: MJPG}, wrist: {type: opencv, index_or_path: <wrist>, width: 640, height: 480, fps: 30, fourcc: MJPG} }" \
   --teleop.type=so101_leader --teleop.port=/dev/ttyACM1 --teleop.id=<leader id> \
   --enable_torque_estimator=true --estimation_method=ekf --use_static_gate=false \
-  --weight_sort.pose_file=weigh_pose_camup_orange_robot.json \
+  --weight_sort.pose_file=sim/weigh_pose_camup_orange_robot.json \
   --weight_sort.masses_g='[30,50]' --weight_sort.heavy_bin=right \
   --dataset.repo_id=<hf 帳號>/weight_sort_full --dataset.root=~/datasets/weight_sort_full \
   --dataset.single_task="Sort the object by weight" \

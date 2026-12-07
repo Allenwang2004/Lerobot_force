@@ -1,0 +1,12 @@
+{
+  "robot_id": "orange_robot",
+  "saved": "2026-12-08, from sim/scripts/generate_demos.py WEIGH_POSE_REAL (E033 pose, wrist_roll -90 = camera up)",
+  "joints_deg": {
+    "shoulder_pan": -38.37,
+    "shoulder_lift": -1.80,
+    "elbow_flex": 63.25,
+    "wrist_flex": -44.35,
+    "wrist_roll": -90.0,
+    "gripper": 0.0
+  }
+}
