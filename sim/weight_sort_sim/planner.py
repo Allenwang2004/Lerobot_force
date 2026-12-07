@@ -19,6 +19,8 @@ joint targets in real robot units (deg x5, gripper 0-100), one row per frame.
 - Pick (instruction "Pick up the object"): rest -> behind the top box -> forward onto the body ->
   close -> lift. Ends lifted, as the recorded pick episodes do; the program then moves the arm to
   the weighing pose.
+- Weigh: as ``scripts/hpi_weigh_routine.py`` on the real robot (``WeighConfig``): still at the
+  weighing pose, then straight up and down strokes of the TCP.
 - Place (instruction "Place the object in the left/right bin"): weighing pose -> above the zone ->
   down -> open -> back off -> rest, as the recorded place episodes.
 """
@@ -42,6 +44,20 @@ GRIPPER_CLOSED = 0.0  # commanded; the box stops the jaw (E033 holding about 28-
 # Real units: the release first only loosens the grip (the jaws stop on the body at about 57 in sim),
 # then the jaws slide off the body, then open fully (user, 2026-12-07).
 GRIPPER_LOOSE = 70.0
+
+
+@dataclass
+class WeighConfig:
+    """The real weighing routine, as run in E033: the defaults of ``WeighRoutineConfig`` in
+    ``src/lerobot/robots/so_follower/dynamics/weigh_routine.py`` (copied: that package imports the
+    robot drivers, which the Isaac Lab container does not have)."""
+
+    stroke_height_m: float = 0.10  # vertical TCP travel of one stroke
+    stroke_duration_s: float = 1.5  # one up (or down) stroke, constant joint velocity
+    n_strokes: int = 3  # up+down pairs
+    hold_s: float = 0.5  # still at the bottom and at the top of every stroke, and at the end
+    warmup_s: float = 2.0  # still at the weighing pose before the first stroke
+    approach_speed_deg_s: float = 20.0  # joint speed of the program move to the weighing pose
 
 
 @dataclass
@@ -487,13 +503,55 @@ class Planner:
         m.segments.append(self.hold(name, rest, cfg.hold_s))
         return m
 
+    def stroke_top(
+        self, q_bottom: np.ndarray, height_m: float, iterations: int = 50, tol_m: float = 1e-4
+    ) -> np.ndarray:
+        """Joint targets (real units) raising the TCP ``height_m`` straight up from ``q_bottom``,
+        changing only shoulder lift and elbow (as ``solve_stroke_top`` on the real robot)."""
+        idx = [1, 2]
+        q = np.deg2rad(np.asarray(q_bottom[:5], dtype=float))
+        target = self.kin.fk(q)[:3, 3] + np.array([0.0, 0.0, height_m])
+        err = np.inf
+        for _ in range(iterations):
+            p = self.kin.fk(q)[:3, 3]
+            residual = target - p
+            err = float(np.linalg.norm(residual))
+            if err < tol_m:
+                break
+            jac = np.empty((3, len(idx)))
+            for c, i in enumerate(idx):
+                dq = q.copy()
+                dq[i] += 1e-6
+                jac[:, c] = (self.kin.fk(dq)[:3, 3] - p) / 1e-6
+            q[idx] += np.linalg.lstsq(jac, residual, rcond=None)[0]
+        if err >= tol_m:
+            raise ValueError(f"stroke IK did not converge ({err * 1000:.2f} mm)")
+        return np.r_[np.rad2deg(q), q_bottom[5]]
+
+    def weigh(self, q_bottom: np.ndarray, cfg: WeighConfig) -> Segment:
+        """The weighing strokes at ``q_bottom``, frame by frame as ``build_stroke_trajectory`` on the
+        real robot (fixed timing: it is a program, not a teleoperated motion)."""
+        fps = self.cfg.fps
+        bottom = np.asarray(q_bottom, dtype=float)
+        top = self.stroke_top(bottom, cfg.stroke_height_m)
+        n_hold = int(round(cfg.hold_s * fps))
+        n_move = max(2, int(round(cfg.stroke_duration_s * fps)))
+        ramp = np.linspace(0.0, 1.0, n_move + 1)[1:]  # constant joint velocity, ends at the target
+        rows = [bottom] * int(round(cfg.warmup_s * fps))
+        for _ in range(cfg.n_strokes):
+            for a, b in ((bottom, top), (top, bottom)):
+                rows += [a] * n_hold
+                rows += [a + s * (b - a) for s in ramp]
+        rows += [bottom] * n_hold
+        return Segment("weigh", np.array(rows))
+
     def program_move(
         self, start: np.ndarray, goal: np.ndarray, speed_deg_s: float = 20.0, ramp_s: float = 0.3
     ) -> Segment:
         """Straight joint-space move at a bounded speed, as ``move_joints_linear`` on the real robot,
         with ``ramp_s`` of acceleration and deceleration.
 
-        Not recorded: on the robot this is the program's move to the weighing pose. The ramps stand in
+        On the robot this is the program's move to the weighing pose. The ramps stand in
         for the servos' acceleration limit: starting at full speed at once flung a held box out of
         the jaws in simulation (2026-12-07).
         """

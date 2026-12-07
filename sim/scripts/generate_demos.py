@@ -2,10 +2,12 @@
 """Generate scripted pick / place demonstrations of the weight-sorting task in Isaac Sim and
 record them as a LeRobot v3 dataset (front + wrist camera, 640x480, 30 fps).
 
-One session = 4 boxes in a random stack order. Per box: a "Pick up the object" episode (rest ->
-lifted), an unrecorded program move to the weighing pose, then a "Place the object in the
-left/right bin" episode (weighing pose -> rest). Episodes whose box did not end up where intended
-are dropped; a failed pick ends the session.
+One session = 4 boxes in a random stack order. Per box one "Sort the object by weight" episode:
+pick (rest or ready pose -> lifted), the program move to the weighing pose, the weighing strokes of
+the real robot's routine, then the place (weighing pose -> ready pose of the next box, or rest).
+generation.json gives each episode's segment frames, so split_full_episodes.py can cut it into
+"Pick up the object" and "Place the object in the left/right bin" episodes. Episodes whose box did
+not end up where intended are dropped; a failed box ends the session.
 
 Run in the Isaac Lab 3.0 container (nvcr.io/nvidia/isaac-lab:3.0.0, needs an RTX GPU; see
 sim/README.md). Isaac Lab 3.0 is headless by default; cameras are enabled below.
@@ -103,13 +105,15 @@ from weight_sort_sim.kinematics import (  # noqa: E402
     sim_to_real,
 )
 from weight_sort_sim.layout import TaskLayout, session_schedule  # noqa: E402
-from weight_sort_sim.planner import GRIPPER_CLOSED, Motion, MotionConfig, Planner  # noqa: E402
+from weight_sort_sim.planner import GRIPPER_CLOSED, Motion, MotionConfig, Planner, WeighConfig  # noqa: E402
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset  # noqa: E402
 
 logger = logging.getLogger("generate_demos")
 
 FPS = 30
+FULL_TASK = "Sort the object by weight"  # one episode per box: pick, weighing, place (user, 2026-12-07)
+WEIGH = WeighConfig()  # the real robot's weighing routine (E033)
 CAMERAS = {"front": "camera_external", "wrist": "camera_ego"}  # dataset key -> scene sensor
 # orange_robot weighing pose (experiments/e033/weigh_pose_orange_robot.json), gripper commanded closed.
 ROBOT_ORANGE = (0.876, 0.317, 0.132)  # workshop palette (mdp/resets.py ROBOT_COLORS["orange"])
@@ -361,7 +365,7 @@ def run_session(
         # The stack stays put while the top box is gripped, and the boxes under it while it is lifted
         # (WeightSortScene.pin; run_logged releases the top box at the lift and attaches it after).
         scene.pin(order[trial.index :])
-        attach = run_logged(rec, scene, box, pick, pick.task)
+        attach = run_logged(rec, scene, box, pick, FULL_TASK)
         scene.unpin()
         lifted, _ = body_centre(scene, box)
         attached = attach is not None and attach["attached"]
@@ -386,15 +390,17 @@ def run_session(
                 "session %d trial %d: pick failed (lift %.3f m)", session, trial.index, entry["lift_m"]
             )
             return False
-        rec.log_timing("episode")
-        rec.dataset.save_episode()
-        # Program part, not recorded: to the weighing pose, hold (weighing is not simulated).
+        # The program part of the real robot, recorded: to the weighing pose, then the weighing strokes
+        # (the force is not simulated; the motion is). Both run at fixed speed, no time jitter.
         tcp = scene.tcp_urdf()
         offset_tcp = tcp[:3, :3].T @ (lifted - tcp[:3, 3])
-        to_weigh = planner.program_move(pick.targets[-1], WEIGH_POSE_REAL)
-        rec.run(to_weigh.targets, None)
+        to_weigh = planner.program_move(pick.targets[-1], WEIGH_POSE_REAL, WEIGH.approach_speed_deg_s)
+        rec.run(to_weigh.targets, FULL_TASK)
         log_box(scene, box, "at weighing pose")
-        rec.hold(WEIGH_POSE_REAL, 1.0)
+        weigh = planner.weigh(WEIGH_POSE_REAL, WEIGH)
+        rec.run(weigh.targets, FULL_TASK)
+        log_box(scene, box, "weighed")
+        n_pick, n_to_weigh, n_weigh = len(pick.targets), len(to_weigh.targets), len(weigh.targets)
         # Place.
         target = lay.zone_place_point(trial.side, trial.n_already_in_zone)
         # On top of a box already in the zone: aim at where that box actually is, as the operator does.
@@ -422,10 +428,11 @@ def run_session(
             )
         except ValueError as err:
             logger.warning("session %d trial %d: no place plan (%s)", session, trial.index, err)
+            discard_episode(rec)
             entry["place_ok"] = None
             log.append(entry)
             return False
-        run_logged(rec, scene, box, place, place.task)
+        run_logged(rec, scene, box, place, FULL_TASK)
         rec.hold(place.targets[-1], 0.5)
         placed.append((box, target))
         done.append(trial)
@@ -444,6 +451,17 @@ def run_session(
                 "place_err_xy_m": errors[-1][0],
                 "place_err_z_m": errors[-1][1],
                 "zone_boxes_ok": [bool(e[0] < PLACE_TOL_XY_M and e[1] < PLACE_TOL_Z_M) for e in errors],
+                # Frame ranges [start, end) of the episode's parts, for split_full_episodes.py.
+                "segments": {
+                    "pick": [0, n_pick],
+                    "to_weigh": [n_pick, n_pick + n_to_weigh],
+                    "weigh": [n_pick + n_to_weigh, n_pick + n_to_weigh + n_weigh],
+                    "place": [
+                        n_pick + n_to_weigh + n_weigh,
+                        n_pick + n_to_weigh + n_weigh + len(place.targets),
+                    ],
+                },
+                "split_tasks": {"pick": pick.task, "place": place.task},
             }
         )
         log.append(entry)
@@ -551,6 +569,9 @@ def main() -> None:
         "attach_max_gap_m": ATTACH_MAX_GAP_M,
         "attach_min_jaw": ATTACH_MIN_JAW,
         "attach_min_force_n": ATTACH_MIN_FORCE_N,
+        "episode_format": "full",  # one episode per box: pick, to_weigh, weigh, place (see "segments")
+        "full_task": FULL_TASK,
+        "weigh": dataclasses.asdict(WEIGH),
         "episodes": [],
     }
     failed = 0

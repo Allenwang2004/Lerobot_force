@@ -24,7 +24,7 @@ from weight_sort_sim.kinematics import (  # noqa: E402
     sim_to_real,
 )
 from weight_sort_sim.layout import TaskLayout, random_stack, session_schedule  # noqa: E402
-from weight_sort_sim.planner import GRIPPER_OPEN_PICK, MotionConfig, Planner  # noqa: E402
+from weight_sort_sim.planner import GRIPPER_OPEN_PICK, MotionConfig, Planner, WeighConfig  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -123,6 +123,21 @@ def test_place_reaches_both_levels(planner: Planner, side: str, n_already: int):
         "to_rest",
         "rest",
     ]
+
+
+def test_weigh_matches_real_routine(planner: Planner):
+    """E033 routine: 2 s still, 3 x (0.5 s hold, 1.5 s up, 0.5 s hold, 1.5 s down), 0.5 s hold = 435 frames;
+    the top of a stroke is the TCP 10 cm straight up, moving only shoulder lift and elbow."""
+    bottom = np.array([-38.37, -1.80, 63.25, -44.35, -90.0, 0.0])
+    targets = planner.weigh(bottom, WeighConfig()).targets
+    assert targets.shape == (435, 6)
+    np.testing.assert_allclose(targets[0], bottom)
+    np.testing.assert_allclose(targets[-1], bottom)
+    top = planner.stroke_top(bottom, 0.10)
+    np.testing.assert_allclose(top[[0, 3, 4, 5]], bottom[[0, 3, 4, 5]])
+    rise = planner.kin.fk(np.deg2rad(top[:5]))[:3, 3] - planner.kin.fk(np.deg2rad(bottom[:5]))[:3, 3]
+    np.testing.assert_allclose(rise, [0.0, 0.0, 0.10], atol=2e-4)
+    assert np.isclose(np.abs(targets - top).sum(axis=1), 0).sum() == 3 * 16  # end of each up stroke + hold
 
 
 def test_place_ends_at_next_ready_pose(planner: Planner):

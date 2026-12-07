@@ -222,7 +222,9 @@ tmux new -s gen          # 斷線後用 tmux attach -t gen 回來
 INFO generate_demos: Wrote /work/Lerobot/outputs/sim_weight_sort/<時間戳> (N episodes)
 ```
 
-一個完整的 session 有 8 段 episode（4 個盒子，每個盒子夾取、放置各一段）。少於 8 段代表有 episode 被丟掉，原因寫在 `generation.json`。
+一個完整的 session 有 4 段 episode：每顆盒子一段「整段」（指令 `Sort the object by weight`），內容是夾取、移到秤重姿勢、秤重（照實機 E033 的流程：靜止 2 秒，上下 3 次各 10 cm，共 14.5 秒）、放置。少於 4 段代表有盒子失敗，原因寫在 `generation.json`。
+每一段的起訖幀記在 `generation.json` 的 `segments`，8.1 用它切出分段版本（夾取、放置各自一段，跟實機的分段格式一樣）。
+（2026-12-07 以前的 run 是分段格式：每顆盒子夾取、放置各一段，秤重沒有錄。）
 
 ### 6.3 正式產生
 
@@ -393,58 +395,78 @@ python sim/scripts/keep_complete_sessions.py outputs/sim_weight_sort/2*/
 - 每個 run 會多一個 `dataset_complete/`（過濾後的資料集）和 `dataset_complete.json`（留了哪幾輪、刪了哪些 episode）。原本的 `dataset/` 不會被改。
 - 當掉的 run（沒有 `generation.json`）會被跳過；一個完整輪次都沒有的 run 不會寫出 `dataset_complete/`。
 - 已經有 `dataset_complete/` 的 run 會報錯、不會覆蓋。要重做，先刪掉那個 run 的 `dataset_complete/` 和 `dataset_complete.json`。
-- 2026-12-07 實測：seed 100 的 run 有 3 輪、15 段，只有第 1 輪完整，過濾後剩 8 段，可以用 `LeRobotDataset` 讀。
+- 2026-12-07 用舊的分段格式實測：seed 100 的 run 有 3 輪、15 段，只有第 1 輪完整，過濾後剩 8 段，可以用 `LeRobotDataset` 讀。整段格式每個完整輪次是 4 段。
 
-**3. 合併成一個資料集**
+**3. 切出分段版本**
 
-每個 run 各有一個資料集，訓練只讀一個，所以把過濾後的合併起來。
-`HF_USER` 換成你的帳號；`dst_root` 必須是還不存在的資料夾。
+把每條整段 episode 切成「夾取」（開始到抬起）和「放置」（秤完、從秤重姿勢開始到結束）兩段，移到秤重姿勢和秤重那段不放進來。
+這跟實機的分段格式一樣（實機的放置 session 也是從秤重姿勢開始），兩邊可以合併：
+
+```bash
+python sim/scripts/split_full_episodes.py outputs/sim_weight_sort/2*/
+```
+
+- 每個 run 會多一個 `dataset_split/` 和 `dataset_split.json`（每段來自哪條整段、哪個範圍）。`dataset_complete/` 不會被改。
+- 影片要解碼再重新編碼，比較花時間。
+- 已經有 `dataset_split/` 的 run 會報錯、不會覆蓋；沒有 `dataset_complete/` 的 run 會被跳過。
+
+**4. 合併成兩個資料集：整段、分段**
+
+每個 run 各有一個整段（`dataset_complete`）和一個分段（`dataset_split`）資料集，訓練只讀一個，所以各自合併。
+`HF_USER` 換成你的帳號；`DST` 必須是還不存在的資料夾。
 
 ```bash
 HF_USER=<你的 hf 帳號>
-DST=outputs/sim_weight_sort_all_$(date +%Y%m%d)
-# 只取有 dataset_complete/ 的 run（正常結束、而且至少有一個完整輪次）
-ROOTS=$(for d in outputs/sim_weight_sort/2*/; do [ -d "$d/dataset_complete" ] && echo "${d%/}/dataset_complete"; done | paste -sd, -)
-IDS=$(for d in outputs/sim_weight_sort/2*/; do [ -d "$d/dataset_complete" ] && echo "local/run_$(basename "$d")"; done | paste -sd, -)
-echo "合併 $(echo $ROOTS | tr , '\n' | wc -l) 個資料集"
-lerobot-aggregate-datasets \
-  --src_repo_ids="[$IDS]" --src_roots="[$ROOTS]" \
-  --dst_repo_id=$HF_USER/weight_sort_sim --dst_root=$DST
+DAY=$(date +%Y%m%d)
+for KIND in complete split; do
+  NAME=$([ $KIND = complete ] && echo weight_sort_sim_full || echo weight_sort_sim)
+  # 只取有這個資料夾的 run（正常結束、而且至少有一個完整輪次）
+  ROOTS=$(for d in outputs/sim_weight_sort/2*/; do [ -d "$d/dataset_$KIND" ] && echo "${d%/}/dataset_$KIND"; done | paste -sd, -)
+  IDS=$(for d in outputs/sim_weight_sort/2*/; do [ -d "$d/dataset_$KIND" ] && echo "local/run_$(basename "$d")_$KIND"; done | paste -sd, -)
+  echo "$NAME: 合併 $(echo $ROOTS | tr , '\n' | wc -l) 個資料集"
+  lerobot-aggregate-datasets \
+    --src_repo_ids="[$IDS]" --src_roots="[$ROOTS]" \
+    --dst_repo_id=$HF_USER/$NAME --dst_root=outputs/${NAME}_$DAY
+done
 ```
 
-- 只有一個資料集時不用合併（工具至少要兩個），下一步的 `DST` 直接用那個 `outputs/sim_weight_sort/<時間戳>/dataset_complete`。
+- 結果在 `outputs/weight_sort_sim_full_<日期>`（整段）和 `outputs/weight_sort_sim_<日期>`（分段）。
+- 只有一個 run 時不用合併（工具至少要兩個），下一步直接用那個 run 的 `dataset_complete` 和 `dataset_split`。
 - 出現 `Could not load libtorchcodec` 的長警告不影響，會自動改用 pyav。
 - 2026-12-07 實測：兩個資料集（23 + 24 段）合併成 47 段、24977 幀，可以用 `LeRobotDataset` 讀。
 
-**4. 確認合併結果**
+**5. 確認合併結果**（兩個資料集都做，`DST` 換成上面的資料夾）
 
 ```bash
+DST=outputs/weight_sort_sim_full_$DAY     # 分段的換成 outputs/weight_sort_sim_$DAY
 python -c "
 import json; i = json.load(open('$DST/meta/info.json'))
 print('episodes', i['total_episodes'], 'frames', i['total_frames'], 'fps', i['fps'])
 print(list(i['features']))"
 ```
 
-episode 數要等於所有 `dataset_complete.json` 的 `episodes_kept` 加起來，而且是 8 的倍數（每個完整輪次 8 段）。
+- 整段：episode 數要等於所有 `dataset_complete.json` 的 `episodes_kept` 加起來，而且是 4 的倍數（每個完整輪次 4 段）。
+- 分段：episode 數是整段的 2 倍。
 
-**5. 上傳（私人資料集）**
+**6. 上傳（私人資料集）**（兩個資料集各上傳一次）
 
 用 LeRobot 自己的上傳，它會一起建立 LeRobot 讀資料集需要的版本 tag（`hf upload` 不會）：
 
 ```bash
+NAME=weight_sort_sim_full                  # 分段的換成 weight_sort_sim
 python - <<PY
 from lerobot.datasets import LeRobotDataset
-ds = LeRobotDataset("$HF_USER/weight_sort_sim", root="$DST")
+ds = LeRobotDataset("$HF_USER/$NAME", root="outputs/${NAME}_$DAY")
 print(ds.meta.total_episodes, "episodes")
 ds.push_to_hub(private=True, upload_large_folder=True)
 PY
 ```
 
-- 上傳完到 `https://huggingface.co/datasets/<你的 hf 帳號>/weight_sort_sim` 確認是 **Private**、episode 數正確。
+- 上傳完到 `https://huggingface.co/datasets/<你的 hf 帳號>/weight_sort_sim_full`（和 `weight_sort_sim`）確認是 **Private**、episode 數正確。
 - 在別的機器（例如 Brev 訓練機）讀的時候用 `--dataset.repo_id=<你的 hf 帳號>/weight_sort_sim`，要有能讀私人資料集的 token。
 - 每次合併上傳用了哪些 run（時間戳）、哪些 seed、哪個 commit，記下來。
 
-【未驗證】第 5 步的上傳還沒實際跑過。
+【未驗證】第 6 步的上傳還沒實際跑過。
 
 **實機資料不要跟模擬資料合併**：實機錄的 `observation.state` 是 124 維（還有電流、負載等）加上 `observation.hpi`，
 模擬只有 6 維，欄位不同，合併工具會拒絕。實機資料另外上傳成自己的資料集（`docs/project/THOR_TODO.md` §8）。

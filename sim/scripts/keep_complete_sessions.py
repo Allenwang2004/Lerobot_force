@@ -42,9 +42,16 @@ def trials_per_session(generation: dict) -> int:
 def saved_episodes(generation: dict) -> list[tuple[int, str]]:
     """(session, expected task) of each saved episode, in dataset order.
 
-    generate_demos.py saves a pick when it succeeded and then the place when it succeeded; failed
+    With ``episode_format`` "full" generate_demos.py saves one episode per box that was picked and
+    placed. Older runs saved a pick when it succeeded and then the place when it succeeded. Failed
     episodes are dropped (runs made with --keep_failed are refused before this).
     """
+    if generation.get("episode_format") == "full":
+        return [
+            (entry["session"], generation["full_task"])
+            for entry in generation["episodes"]
+            if entry.get("pick_ok") and entry.get("place_ok")
+        ]
     episodes = []
     for entry in generation["episodes"]:
         if entry.get("pick_ok"):
