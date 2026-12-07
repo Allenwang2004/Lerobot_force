@@ -22,6 +22,10 @@ BASE_BOTTOM_Z = -0.0024
 SIDES = ("left", "right")
 
 
+# Visual only: how full the 30 g and 50 g boxes are with beans. Placeholder values, not measured.
+ASSUMED_BEAN_FILL = {30: 0.35, 50: 0.7}
+
+
 @dataclass(frozen=True)
 class BoxSpec:
     """A round box: a body with a wider lid on top. Lengths in m, mass in kg."""
@@ -44,11 +48,18 @@ class TaskLayout:
     n_boxes: int = 4
     masses_kg: tuple[float, ...] = (0.030, 0.030, 0.050, 0.050)  # two light, two heavy
     heavy_side: str = "right"
-    # Stack centre: 20 cm in front of the base's front edge, straight ahead.
-    stack_distance_from_base_edge: float = 0.20
-    zone_lateral_offset: float = 0.10  # left / right zones shifted sideways from the stack
-    riser_height: float = 0.03  # under the stack only; the zones sit on the table
-    riser_size_xy: tuple[float, float] = (0.08, 0.08)  # not measured; only used in simulation
+    # Stack centre: 25 cm in front of the base's front edge, straight ahead (as in E033).
+    stack_distance_from_base_edge: float = 0.25
+    # Zones 15 cm to each side of the stack and 5.5 cm further from the base (2026-12-07), so the left
+    # zone's riser (8 cm square) stays clear of the box held at the weighing pose (body centre about
+    # x 25 cm, y 15 cm; lid radius 3.5 cm): riser near edge at x 33 cm, 4.5 cm past the lid.
+    # Both risers stay on the workshop mat (x 13.3-43.8 cm, y -24.9..20.8 cm in the URDF base frame).
+    zone_lateral_offset: float = 0.15
+    zone_back_offset: float = 0.055
+    riser_height: float = 0.03  # under the stack and under each zone (zones since 2026-12-07)
+    # About the body diameter (user, 2026-12-07; not measured). At 8 cm the jaws' thick base came
+    # down on it when gripping the bottom box.
+    riser_size_xy: tuple[float, float] = (0.06, 0.06)
     table_z: float = BASE_BOTTOM_Z
 
     def __post_init__(self) -> None:
@@ -57,6 +68,10 @@ class TaskLayout:
         if len(self.masses_kg) != self.n_boxes:
             raise ValueError("one mass per box")
 
+    def bean_fill_for_mass(self, mass_kg: float) -> float:
+        """Visual bean fill (0-1 of the box height): ASSUMED until measured on the real boxes."""
+        return ASSUMED_BEAN_FILL.get(round(mass_kg * 1000), 0.5)
+
     @property
     def stack_xy(self) -> np.ndarray:
         return np.array([BASE_FRONT_EDGE_X + self.stack_distance_from_base_edge, 0.0])
@@ -64,7 +79,7 @@ class TaskLayout:
     def zone_xy(self, side: str) -> np.ndarray:
         """Centre of a place zone; left is +y."""
         sign = {"left": 1.0, "right": -1.0}[side]
-        return self.stack_xy + np.array([0.0, sign * self.zone_lateral_offset])
+        return self.stack_xy + np.array([self.zone_back_offset, sign * self.zone_lateral_offset])
 
     def side_for_mass(self, mass_kg: float) -> str:
         """Heavier than the midpoint of the two masses goes to ``heavy_side``."""
@@ -94,12 +109,12 @@ class TaskLayout:
         The TCP grips the middle of the body, so the held box hangs half a body height below it.
         """
         tops = [self.table_z + self.riser_height + n_left_in_stack * self.box.height]
-        tops += [self.table_z + n * self.box.height for n in n_in_zone.values()]
+        tops += [self.table_z + self.riser_height + n * self.box.height for n in n_in_zone.values()]
         return max(tops) + 0.5 * self.box.body_height + margin
 
     def zone_place_point(self, side: str, n_already: int) -> np.ndarray:
         """Body centre of a box placed on top of ``n_already`` boxes in a zone."""
-        return self.body_centre(self.zone_xy(side), n_already, on_riser=False)
+        return self.body_centre(self.zone_xy(side), n_already, on_riser=True)
 
 
 @dataclass(frozen=True)

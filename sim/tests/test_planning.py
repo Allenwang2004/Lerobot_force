@@ -18,12 +18,13 @@ from weight_sort_sim.box_usda import box_usda  # noqa: E402
 from weight_sort_sim.clearance import check_segment, obstacles  # noqa: E402
 from weight_sort_sim.kinematics import (  # noqa: E402
     REST_POSE_REAL,
+    REST_POSE_SIM,
     Kinematics,
     real_to_sim,
     sim_to_real,
 )
 from weight_sort_sim.layout import TaskLayout, random_stack, session_schedule  # noqa: E402
-from weight_sort_sim.planner import GRIPPER_OPEN, MotionConfig, Planner  # noqa: E402
+from weight_sort_sim.planner import GRIPPER_OPEN_PICK, MotionConfig, Planner  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -33,9 +34,9 @@ def planner() -> Planner:
 
 def test_layout_matches_task_description():
     lay = TaskLayout()
-    assert lay.stack_xy[0] == pytest.approx(0.0646 + 0.20)
-    assert lay.zone_xy("left")[1] == pytest.approx(0.10)  # robot's left is +y
-    assert lay.zone_xy("right")[1] == pytest.approx(-0.10)
+    assert lay.stack_xy[0] == pytest.approx(0.0646 + 0.25)
+    np.testing.assert_allclose(lay.zone_xy("left"), lay.stack_xy + [0.055, 0.15])  # robot's left is +y
+    np.testing.assert_allclose(lay.zone_xy("right"), lay.stack_xy + [0.055, -0.15])
     assert lay.side_for_mass(0.050) == "right"
     assert lay.side_for_mass(0.030) == "left"
     # Top box body centre: riser + 3 boxes + half a body above the table.
@@ -77,14 +78,26 @@ def test_pick_reaches_every_level(planner: Planner, n_left: int):
     grasp = lay.stack_grasp_point(n_left)
     motion = planner.pick(grasp)
     names = [s.name for s in motion.segments]
-    assert names == ["start", "to_pregrasp", "approach", "close", "lift", "lifted"]
-    np.testing.assert_allclose(motion.targets[0], REST_POSE_REAL)
-    approach_end = motion.segments[2].targets[-1]
+    assert names == [
+        "start",
+        "to_ready",
+        "turn",
+        "to_pregrasp",
+        "open",
+        "approach",
+        "center",
+        "close",
+        "lift",
+        "lifted",
+    ]
+    np.testing.assert_allclose(motion.targets[0], REST_POSE_SIM)
+    approach_end = motion.segments[5].targets[-1]
     tcp = planner.kin.fk(np.deg2rad(approach_end[:5]))
-    assert np.linalg.norm(tcp[:3, 3] - grasp) < 0.003
-    assert tcp[2, 2] < 0  # approach axis points down (side grasp tilted down)
-    assert approach_end[5] == GRIPPER_OPEN
-    assert abs(approach_end[4] - 90.0) < 5  # wrist roll as in the real demos
+    body_centre = tcp[:3, 3] + tcp[:3, :3] @ np.asarray(planner.cfg.grasp_offset_tcp)
+    assert np.linalg.norm(body_centre - grasp) < 0.003
+    assert tcp[2, 2] < 0.05  # approach axis level or pointing down
+    assert approach_end[5] == GRIPPER_OPEN_PICK
+    assert abs(approach_end[4] - planner.cfg.wrist_roll_deg) < 5
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
@@ -96,13 +109,17 @@ def test_place_reaches_both_levels(planner: Planner, side: str, n_already: int):
         lay.zone_place_point(side, n_already), start=weigh, task=f"Place the object in the {side} bin"
     )
     np.testing.assert_allclose(motion.targets[0], weigh)
-    np.testing.assert_allclose(motion.targets[-1], REST_POSE_REAL)
+    np.testing.assert_allclose(motion.targets[-1], REST_POSE_SIM)
     assert [s.name for s in motion.segments] == [
         "start",
         "to_hover",
         "lower",
+        "loosen",
+        "down",
+        "uncenter",
         "open",
         "retreat",
+        "turn",
         "to_rest",
         "rest",
     ]
@@ -112,7 +129,7 @@ def test_motions_are_smooth(planner: Planner):
     motion = planner.pick(TaskLayout().stack_grasp_point(4))
     arm_step = np.abs(np.diff(motion.targets[:, :5], axis=0)).max()
     # deg per frame at 30 fps; the E033 teleoperated episodes peak at 1.7-5.0
-    assert arm_step < 3.0
+    assert arm_step < 3.5
 
 
 def test_box_usda_has_mass_and_two_cylinders():
@@ -121,7 +138,8 @@ def test_box_usda_has_mass_and_two_cylinders():
     assert text.count('def Cylinder "') == 2
 
 
-WEIGH_POSE = np.array([-38.37, -1.80, 63.25, -44.35, 90.77, 0.0])
+# E033 weighing pose with the wrist turned to the camera-up roll (to be re-measured on the robot).
+WEIGH_POSE = np.array([-38.37, -1.80, 63.25, -44.35, MotionConfig.wrist_roll_deg, 0.0])
 
 
 @pytest.mark.parametrize("order_g", sorted(set(itertools.permutations([30, 30, 50, 50]))))
@@ -131,24 +149,41 @@ def test_session_does_not_sweep_through_boxes(planner: Planner, order_g: tuple[i
     The retreat is checked before the just-released box is counted: it leaves the way it came in.
     """
     lay, kin = TaskLayout(), planner.kin
-    q = REST_POSE_REAL.copy()
+    offset = np.asarray(planner.cfg.held_offset_tcp)
+    q = REST_POSE_SIM.copy()
     zones = {"left": 0, "right": 0}
     hits = []
     for t in session_schedule(lay, [m / 1000 for m in order_g]):
         n = t.n_left_in_stack
         pick = planner.pick(lay.stack_grasp_point(n), start=q)
         for s in pick.segments:
-            if s.name == "to_pregrasp":
+            if s.name in ("to_ready", "turn", "to_pregrasp", "open"):
                 hits.append(
                     check_segment(kin, lay, s.name, s.targets, obstacles(lay, n, zones), holding=False)
                 )
             if s.name in ("lift", "lifted"):
                 hits.append(
-                    check_segment(kin, lay, s.name, s.targets, obstacles(lay, n - 1, zones), holding=True)
+                    check_segment(
+                        kin,
+                        lay,
+                        s.name,
+                        s.targets,
+                        obstacles(lay, n - 1, zones),
+                        holding=True,
+                        offset_tcp=offset,
+                    )
                 )
         to_weigh = planner.program_move(pick.targets[-1], WEIGH_POSE)
         hits.append(
-            check_segment(kin, lay, "weigh", to_weigh.targets, obstacles(lay, n - 1, zones), holding=True)
+            check_segment(
+                kin,
+                lay,
+                "weigh",
+                to_weigh.targets,
+                obstacles(lay, n - 1, zones),
+                holding=True,
+                offset_tcp=offset,
+            )
         )
         place = planner.place(
             lay.zone_place_point(t.side, t.n_already_in_zone),
@@ -161,11 +196,13 @@ def test_session_does_not_sweep_through_boxes(planner: Planner, order_g: tuple[i
         after = obstacles(lay, n - 1, zones)
         for s in place.segments:
             if s.name in ("rise", "to_hover"):
-                hits.append(check_segment(kin, lay, s.name, s.targets, before, holding=True))
+                hits.append(
+                    check_segment(kin, lay, s.name, s.targets, before, holding=True, offset_tcp=offset)
+                )
             if s.name == "retreat":
                 hits.append(check_segment(kin, lay, s.name, s.targets, before, holding=False))
-            if s.name == "to_rest":
+            if s.name in ("clear", "turn", "to_rest"):
                 hits.append(check_segment(kin, lay, s.name, s.targets, after, holding=False))
-        q = REST_POSE_REAL.copy()
+        q = REST_POSE_SIM.copy()
     hits = [h for h in hits if h is not None]
     assert not hits, [(h.segment, round(h.depth_m, 3)) for h in hits]

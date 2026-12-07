@@ -45,13 +45,18 @@ URDF_PATH = REPO_ROOT / "src/lerobot/robots/so_follower/SOARM101/SO101/so101_new
 _USD_PAN_POS = np.array([0.0207909, -0.0230745, 0.0948817])
 _USD_PAN_QUAT_WXYZ = np.array([-8.963205e-7, 0.7071055, 0.7071081, -8.963237e-7])
 
-# Extra IK start points (rad): arm reaching forward at low, middle and high height, wrist roll 90 deg.
+# Extra IK start points (rad): arm reaching forward at low, middle and high height. The wrist roll
+# entry is replaced by the requested roll in Kinematics.ik.
 IK_SEEDS = [
     np.deg2rad(np.array(q)) for q in ([0, 40, 60, -85, 90], [0, -30, 85, -40, 90], [0, -65, 75, 10, 90])
 ]
 
 # Rest pose of orange_robot (start of the E033 pick episodes), real units.
 REST_POSE_REAL = np.array([-8.5, -101.5, 96.8, 79.3, 86.5, 0.4])
+# Rest pose used in simulation: elbow 10 deg less bent. With the real pose the URDF puts the jaw tip
+# 1.6 cm below the table (real and sim calibrations differ), so the arm started pressed into the
+# table and at random jammed there; in sim it settled at about elbow -9 deg anyway.
+REST_POSE_SIM = REST_POSE_REAL + np.array([0.0, 0.0, -10.0, 0.0, 0.0, 0.0])
 
 
 def rpy_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -212,7 +217,7 @@ class Kinematics:
             )
 
         best = None
-        for seed in [np.asarray(q_seed, dtype=float), *IK_SEEDS]:
+        for seed in [np.asarray(q_seed, dtype=float), *(np.r_[s[:4], roll] for s in IK_SEEDS)]:
             q = self._solve(residual, seed, iterations)
             cost = float(np.linalg.norm(residual(q)))
             if best is None or cost < best[0]:
@@ -222,6 +227,25 @@ class Kinematics:
         pos_err = float(np.linalg.norm(pose[:3, 3] - position))
         axis_err = float(np.arccos(np.clip(pose[:3, 2] @ target_axis, -1.0, 1.0)))
         return q, pos_err, axis_err
+
+    def position_ik(
+        self, position: np.ndarray, q_seed: np.ndarray, iterations: int = 100
+    ) -> tuple[np.ndarray, float]:
+        """Shoulder pan, shoulder lift and elbow placing the TCP at ``position``; wrist flex and
+        wrist roll stay at their ``q_seed`` values (rad), as in a teleoperated reach that keeps the
+        wrist still.
+
+        Returns:
+            q (5,) rad, position error (m).
+        """
+        fixed = np.asarray(q_seed, dtype=float)[3:5].copy()
+
+        def residual(q: np.ndarray) -> np.ndarray:
+            return np.concatenate([self.fk(q)[:3, 3] - position, 10.0 * (q[3:5] - fixed)])
+
+        q = self._solve(residual, np.asarray(q_seed, dtype=float), iterations)
+        q[3:5] = fixed
+        return q, float(np.linalg.norm(self.fk(q)[:3, 3] - position))
 
     def _solve(self, residual, seed: np.ndarray, iterations: int) -> np.ndarray:
         q = np.clip(seed.copy(), self.lower, self.upper)

@@ -20,20 +20,22 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from weight_sort_sim.kinematics import REST_POSE_REAL, Kinematics  # noqa: E402
+from weight_sort_sim.kinematics import REST_POSE_SIM, Kinematics  # noqa: E402
 from weight_sort_sim.layout import SIDES, TaskLayout, random_stack, session_schedule  # noqa: E402
 from weight_sort_sim.planner import GRIPPER_CLOSED, MotionConfig, Planner, Segment  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
 # Weighing pose of orange_robot (experiments/e033/weigh_pose_orange_robot.json), gripper commanded closed.
-WEIGH_POSE_REAL = np.array([-38.37, -1.80, 63.25, -44.35, 90.77, GRIPPER_CLOSED])
+WEIGH_POSE_REAL = np.array(
+    [-38.37, -1.80, 63.25, -44.35, -90.0, GRIPPER_CLOSED]
+)  # E033 pose, roll turned camera-up
 
 
 def build_timeline(layout: TaskLayout, planner: Planner, stack_masses: list[float]) -> list[dict]:
     """Per-frame records: joint targets, phase label, and which box is held / released."""
     frames: list[dict] = []
-    q = REST_POSE_REAL.copy()
+    q = REST_POSE_SIM.copy()
 
     def add(segment: Segment, phase: str, trial: int, held: int | None, event: dict | None = None) -> None:
         for i, row in enumerate(segment.targets):
