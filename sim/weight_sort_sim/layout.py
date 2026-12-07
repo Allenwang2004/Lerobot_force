@@ -30,9 +30,9 @@ ASSUMED_BEAN_FILL = {30: 0.35, 50: 0.7}
 class BoxSpec:
     """A round box: a body with a wider lid on top. Lengths in m, mass in kg."""
 
-    body_radius: float = 0.030
+    body_radius: float = 0.029  # 5.8 cm diameter (user, 2026-12-07; was 6 cm, neither measured)
     body_height: float = 0.019
-    lid_radius: float = 0.035
+    lid_radius: float = 0.0325  # 6.5 cm diameter (user, 2026-12-07; was 7 cm, neither measured)
     lid_height: float = 0.011
 
     @property

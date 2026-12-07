@@ -147,7 +147,8 @@ GROOVE_CLEARANCE_M = 0.0005  # radial, at the bottom of the groove
 # The groove's inner wall is chamfered 45 deg, this much wider at the top, so a box set down off
 # centre slides in, as on the real boxes (user, 2026-12-07). With a square edge and 0.5 mm clearance
 # a box set down 1 mm off landed on the rim and fell.
-GROOVE_CHAMFER_M = 0.002
+# 1.5 mm since the lid is 6.5 cm across: 2 mm left a knife edge at the rim (user, 2026-12-07).
+GROOVE_CHAMFER_M = 0.0015
 
 
 def ring_mesh(

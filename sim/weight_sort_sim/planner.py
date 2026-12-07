@@ -35,8 +35,8 @@ from .kinematics import REST_POSE_SIM, Kinematics, approach_direction
 # to 52-63) the anti-slip pads dragged the released box about 2 cm during the retreat in sim.
 GRIPPER_OPEN = 100.0
 # Real units, for the pick approach: fully open, then closed on the box. Tilted 17 deg, the open
-# jaws must clear the 3.5 cm lids of the box and the one below: at 55 the clearance is about 1 mm
-# (URDF jaw meshes), fully open 7-9 mm.
+# jaws must clear the lids of the box and the one below: with 3.5 cm lid radius, at 55 the clearance
+# was about 1 mm (URDF jaw meshes), fully open 7-9 mm.
 GRIPPER_OPEN_PICK = 100.0
 GRIPPER_CLOSED = 0.0  # commanded; the box stops the jaw (E033 holding about 28-32)
 # Real units: the release first only loosens the grip (the jaws stop on the body at about 57 in sim),
@@ -95,9 +95,12 @@ class MotionConfig:
     # jaws grip 2.5 cm back (16.7 mm of jaw in 17 mm of body) and 1 mm above the body centre, the middle
     # of the visible body. At 3 cm and 3 mm the fixed jaw pressed the lid up and tipped the stack; at
     # 2 cm the jaws squeezed a 30 g box out toward their tips (sim, 2026-12-07).
-    grasp_offset_tcp: tuple[float, float, float] = (-0.040, -0.001, -0.025)
-    # Held: the fixed jaw 1 mm from the body (3 cm radius + 1 mm); the pick moves there before closing.
-    held_offset_tcp: tuple[float, float, float] = (-0.031, -0.001, -0.025)
+    # Now 2 cm back, nearer the jaw tips, as the real robot holds it (photo, user, 2026-12-07); with
+    # the current jaw mapping the jaws then stop on the body at about 52 instead of 58 (URDF mesh).
+    # 1.5 cm: the box pitched up to 28 deg in the jaws at the lift and one fell at the place.
+    grasp_offset_tcp: tuple[float, float, float] = (-0.040, -0.001, -0.020)
+    # Held: the fixed jaw 1 mm from the body (2.9 cm radius + 1 mm); the pick moves there before closing.
+    held_offset_tcp: tuple[float, float, float] = (-0.030, -0.001, -0.020)
 
 
 @dataclass
@@ -279,15 +282,19 @@ class Planner:
 
     # ------------------------------------------------------------------ motions
 
-    def pick(
-        self, grasp_point: np.ndarray, start: np.ndarray = REST_POSE_SIM, task: str = "Pick up the object"
-    ) -> Motion:
-        """Pick the box whose body centre is at ``grasp_point`` (URDF base frame, m)."""
+    def ready_pose(self, grasp_point: np.ndarray, gripper: float = GRIPPER_OPEN) -> np.ndarray:
+        """Joint pose (sim units) at the pick's ready point for the box at ``grasp_point``, wrist
+        already turned: where a place ends when another box is to be picked (user, 2026-12-07)."""
+        _, _, _, q_pre, _, q_ready = self._pick_approach(grasp_point, REST_POSE_SIM)
+        return np.r_[q_ready[:4], q_pre[4], gripper]
+
+    def _pick_approach(
+        self, grasp_point: np.ndarray, start: np.ndarray
+    ) -> tuple[float, np.ndarray, float, np.ndarray, np.ndarray, np.ndarray]:
+        """Grasp tilt, grasp TCP, reach, pregrasp joints, pregrasp TCP and ready joints of a pick."""
         cfg = self.cfg
         xy = grasp_point[:2]
-        start = np.asarray(start, dtype=float)
         offset = np.asarray(cfg.grasp_offset_tcp)
-
         radial = np.r_[xy / np.linalg.norm(xy), 0.0]
 
         tilt = self.choose_tilt(
@@ -315,18 +322,35 @@ class Planner:
             )
         q_pre = back.targets[-1]
         pre = tcp - reach * radial
-        m = Motion(task)
-        m.segments.append(self.hold("start", start, cfg.hold_s))
-        # Leave the rest pose for a point at least ready_z_m high behind the box, wrist roll and gripper
-        # unchanged; turn the wrist there, then go down to the pregrasp and open. Swinging straight
-        # from the rest pose to a low pregrasp drove the gripper into the table and jammed the arm,
-        # and turning the wrist low would sweep the camera mount through the riser (sim, 2026-12-07).
+        # A point at least ready_z_m high behind the box: swinging straight from the rest pose to a
+        # low pregrasp drove the gripper into the table and jammed the arm (sim, 2026-12-07).
         ready = pre.copy()
         ready[2] = max(pre[2], cfg.ready_z_m)
         ready_tilt = self.choose_tilt(lambda t: [ready], q_pre, xy, min_tilt=tilt)  # need not be level
         q_ready = self._ik(ready, q_pre, xy, ready_tilt)
-        m.segments.append(self.joint_move("to_ready", start, np.r_[q_ready[:4], start[4:6]], cfg.transit_s))
-        q = self.turn_wrist(m, m.segments[-1].targets[-1], q_pre[4])
+        return tilt, tcp, reach, q_pre, pre, q_ready
+
+    def pick(
+        self, grasp_point: np.ndarray, start: np.ndarray = REST_POSE_SIM, task: str = "Pick up the object"
+    ) -> Motion:
+        """Pick the box whose body centre is at ``grasp_point`` (URDF base frame, m).
+
+        ``start``: the rest pose, or the ready pose (``ready_pose``) a previous place ended at.
+        """
+        cfg = self.cfg
+        start = np.asarray(start, dtype=float)
+        offset = np.asarray(cfg.grasp_offset_tcp)
+        tilt, tcp, reach, q_pre, pre, q_ready = self._pick_approach(grasp_point, start)
+        m = Motion(task)
+        m.segments.append(self.hold("start", start, cfg.hold_s))
+        # To the ready point, wrist roll and gripper unchanged; turn the wrist there (turning it low
+        # would sweep the camera mount through the riser), then down to the pregrasp and open.
+        q = start
+        ready_joints = np.r_[q_ready[:4], start[4:6]]
+        if np.abs(ready_joints - start).max() > 1.0:  # not already there
+            m.segments.append(self.joint_move("to_ready", start, ready_joints, cfg.transit_s))
+            q = m.segments[-1].targets[-1]
+        q = self.turn_wrist(m, q, q_pre[4])
         m.segments.append(self.joint_move("to_pregrasp", q, np.r_[q_pre[:5], q[5]], cfg.lift_s))
         m.segments.append(
             self.gripper_move("open", m.segments[-1].targets[-1], GRIPPER_OPEN_PICK, cfg.grip_s)
@@ -372,7 +396,8 @@ class Planner:
         min_tilt_deg: float | None = None,
         tilt_raise_radius_m: float = 0.0,
     ) -> Motion:
-        """Place the held box so its body centre ends at ``box_target`` (URDF base frame, m).
+        """Place the held box so its body centre ends at ``box_target`` (URDF base frame, m), then go
+        to ``rest`` (sim joint units): the rest pose, or the next pick's ``ready_pose``.
 
         ``min_tilt_deg``: smallest approach tilt (default ``place_tilt_deg``). The box was gripped
         level, so it tilts with the gripper; the release is raised by ``tilt_raise_radius_m`` *
@@ -454,9 +479,12 @@ class Planner:
             q_top = np.r_[self._ik(top, q, back[:2], up_tilt), GRIPPER_OPEN]
             m.segments.append(self.joint_move("clear", q, q_top, cfg.lift_s))
             q = q_top
+        # Ends at ``rest``: the rest pose, or the next pick's ready pose (``ready_pose``).
+        rest = np.asarray(rest, dtype=float)
+        name = "rest" if np.allclose(rest, REST_POSE_SIM) else "ready"
         q = self.turn_wrist(m, q, rest[4])
-        m.segments.append(self.joint_move("to_rest", q, np.asarray(rest, dtype=float), cfg.transit_s))
-        m.segments.append(self.hold("rest", np.asarray(rest, dtype=float), cfg.hold_s))
+        m.segments.append(self.joint_move(f"to_{name}", q, rest, cfg.transit_s))
+        m.segments.append(self.hold(name, rest, cfg.hold_s))
         return m
 
     def program_move(

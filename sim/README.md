@@ -7,8 +7,8 @@ recordings. Scene, robot, lightbox and cameras come from NVIDIA's
 
 ## Task modelled
 
-- Four transparent round boxes stacked on a 3 cm riser. Each box is a body (radius 3.0 cm,
-  height 1.9 cm) with a lid on top (radius 3.5 cm, height 1.1 cm). Two boxes weigh 30 g and two
+- Four transparent round boxes stacked on a 3 cm riser. Each box is a body (diameter 5.8 cm,
+  height 1.9 cm) with a lid on top (diameter 6.5 cm, height 1.1 cm); not measured, see `layout.BoxSpec`. Two boxes weigh 30 g and two
   weigh 50 g; the stack order is random per session.
 - The stack centre is 20 cm in front of the front edge of the robot base, straight ahead. The
   place zones are shifted 10 cm to each side (left is the robot's left).

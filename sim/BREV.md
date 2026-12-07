@@ -132,15 +132,9 @@ git clone https://github.com/Allenwang2004/Lerobot_force.git
 cd Lerobot_force && git checkout groot-n1.7-force
 ```
 
-在 Mac 上改了但還沒 commit 的 `sim/` 程式碼，從 **Mac** 同步過去：
-
-```bash
-# 在 Mac 上，於 repo 根目錄執行
-rsync -av --exclude __pycache__ sim/ isaac-weightsort:~/Lerobot_force/sim/
-```
-
-`generation.json` 記錄的是 `git_commit`（HEAD），**不包含沒 commit 的修改**。
-要正式產生訓練資料的話，先 commit、push，再到機器上 `git pull`，這樣 commit 才對得上實際跑的程式碼。
+`generation.json` 記錄的是機器上 repo 的 `git_commit`（HEAD），**不包含沒 commit 的修改**。
+所以正式收資料時，程式一律在 Mac 上 commit、push，機器上照 6.4 的 B 更新到同一個 commit。
+（除錯時可以從 Mac 用 `rsync -av --exclude __pycache__ sim/ <機器>:~/Lerobot_force/sim/` 直接傳，但這樣收的資料不能用來訓練。）
 
 ### 5.4 建立 Docker image
 
@@ -244,92 +238,91 @@ INFO generate_demos: Wrote /work/Lerobot/outputs/sim_weight_sort/<時間戳> (N 
 - 除錯用的參數：`--max_trials 1`（每個 session 只做一個盒子）、`--first_trial 2`（前面的盒子直接擺進放置區，從第 3 顆開始）、`--log_segments`（每段動作後記錄盒子和關節）。
   `--keep_failed` 會連失敗的 episode 也存下來，**這種資料不能拿去訓練**。
 
-### 6.4 多台機器同時收資料（2026-12-07 實測的數字）
+### 6.4 多台機器同時收資料（照這節做）
 
-目標：例如 100 個 session（每個 session 4 顆盒子、最多 8 段 episode）。
+每台機器都照下面 A-E 做。第 k 台機器（k = 1, 2, 3, ...，`isaac-weightsort` 是第 1 台）用 seed `100k` 和 `100k+1`。
+**所有機器、所有程式的 seed 都不能重複**，重複的 seed 會產生一模一樣的資料。用了哪幾台、哪些 seed，記下來。
 
-**一台機器同時跑幾個**
+**A. 開機器、第一次設定**（每台一次）
+
+1. 第 3 節建立機器，名稱例如 `isaac-weightsort-2`。等 `brev ls` 顯示 `RUNNING / COMPLETED / READY`。
+2. `ssh isaac-weightsort-2` 進去，照第 5 節做完 5.1-5.5：檢查 GPU、下載 workshop（要 `git lfs pull`）、clone 本 repo、`docker pull` + `docker build`、建立 `~/run_gen3.sh`。
+   `docker pull` 33.8 GB 加 `docker build`，要等一段時間。
+3. （可省略，啟動會快一點）把第 1 台的 Isaac Sim 快取複製過去，在 **Mac** 上：
+
+   ```bash
+   rsync -a isaac-weightsort:~/docker/isaaclab3-cache/ /tmp/isaaclab3-cache/
+   rsync -a /tmp/isaaclab3-cache/ isaac-weightsort-2:~/docker/isaaclab3-cache/
+   ```
+
+**B. 程式更新到最新的 commit**（每次收之前都做）
+
+程式只從 GitHub 拿，不要用 rsync 傳，這樣 `generation.json` 裡的 `git_commit` 才對得上實際跑的程式。
+
+```bash
+cd ~/Lerobot_force
+git fetch origin
+git checkout groot-n1.7-force
+git reset --hard origin/groot-n1.7-force   # 丟掉機器上任何本地修改（例如之前 rsync 過去的）
+git status --short | grep -v outputs       # 要沒有任何輸出
+git log -1 --format='%h %s'                # 每台機器都要是同一個 commit；跟 Mac 上 `git log -1` 對一下
+```
+
+**C. 開始收**（在 `tmux` 裡做，SSH 斷線不會中斷）
+
+```bash
+tmux new -s gen            # 斷線後用 tmux attach -t gen 回來
+K=2                        # 第幾台機器
+SESSIONS=12                # 每個程式幾個 session；同時跑 2 個時，12 個約 2 小時
+for S in $((100*K)) $((100*K+1)); do
+  nohup ~/run_gen3.sh --sessions $SESSIONS --seed $S --max_sessions_failed 1000 > ~/collect_$S.log 2>&1 &
+  sleep 30
+done
+```
+
+- 一台機器同時跑 **2 個**。3 個比較快一點，但有當掉過一次，而且啟動變很慢。
+- **不要加** `--keep_failed`（會把失敗的 episode 也存起來，不能拿去訓練）和 `--log_segments`（只是除錯用）。
+- `--max_sessions_failed 1000`：預設 5，失敗 5 個 session 就整個停掉；正式收不要讓它停。
+- 兩個程式啟動要間隔 20 秒以上：輸出資料夾用秒命名，同一秒啟動會撞名。
+- 中途不要 `docker kill`：資料集要正常結束才會寫完整。要少收一點，下次把 `SESSIONS` 設小。
+
+**D. 看進度、確認跑完**
+
+```bash
+grep -E "session .* (ok|failed)|Wrote|Traceback" ~/collect_*.log | tail -20
+sudo docker ps            # 沒有任何容器 = 都跑完了
+```
+
+每個程式最後一行是 `Wrote /work/Lerobot/outputs/sim_weight_sort/<時間戳> (N episodes)`。有 `Traceback` 的話，把那個 log 拿回來看。
+
+**E. 把資料拿回 Mac，然後刪機器**
+
+在 **Mac** 上（影片只有 root 能讀，所以要 `--rsync-path="sudo rsync"`）：
+
+```bash
+M=isaac-weightsort-2
+rsync -av --rsync-path="sudo rsync" $M:~/Lerobot_force/outputs/sim_weight_sort/ outputs/sim_weight_sort/
+mkdir -p outputs/sim_weight_sort/logs_$M && rsync -av "$M:~/collect_*.log" outputs/sim_weight_sort/logs_$M/
+ls -la outputs/sim_weight_sort/*/dataset/videos/*/chunk-000/   # 每個資料夾 front、wrist 各一個 mp4
+```
+
+確認資料都在 Mac 上之後才刪機器（第 9 節）。`massedcompute_*` 不能停機，只能刪，刪了硬碟內容就沒了。
+
+**實測數字**（2026-12-07，RTX 6000 Ada、12 核）
 
 | 同時跑 | 每顆盒子 | 總產量（相對 1 個） | 備註 |
 | --- | --- | --- | --- |
 | 1 個 | 約 1.8 分鐘 | 1 倍 | 啟動約 4.5 分鐘 |
-| 2 個 | 約 2.3-2.5 分鐘 | 約 1.5 倍 | **建議用這個** |
-| 3 個 | 約 2.9 分鐘 | 約 1.9 倍 | 有一個程式當掉（crash dump，原因不明），啟動拉長到約 12 分鐘 |
+| 2 個 | 約 2.3-2.5 分鐘 | 約 1.5 倍 | 建議 |
+| 3 個 | 約 2.9 分鐘 | 約 1.9 倍 | 有一個當掉，啟動拉長到約 12 分鐘 |
 
-RTX 6000 Ada、12 核、70 GB RAM 的機器。一個 session 全部成功時約 4 × 2.4 ≈ 10 分鐘（同時跑 2 個時）；中途失敗的 session 會提早結束，比較短。
+一個 4 顆都成功的 session 約 10 分鐘。失敗的那一顆不存，該 session 後面的盒子也不跑，所以平均每個 session 少於 8 段。
 
-**成功率**：最近的測試中，大約一半以上的 session 能 4 顆都放完；其他的在第 3 或第 4 顆失敗。
-失敗的那一顆不會存進資料集，同一個 session 前面成功的 episode 會保留，但後面的盒子不會再跑。
-所以平均每個 session 少於 8 段，要多跑一些 session。
+**模擬裡的簡化（每次都寫在 `generation.json`）**
 
-**新機器的準備時間**：建立機器約 6-7 分鐘；`docker pull` 33.8 GB 加上 `docker build`，實際時間沒量過（第一台花了大約半小時以上）。
-第一次啟動 Isaac Sim 會編譯 shader，比較慢；`~/docker/isaaclab3-cache` 只有約 7 MB，可以從已經跑過的機器複製過去：
-
-```bash
-# 在 Mac 上，從舊機器拿到 Mac，再傳到新機器
-rsync -a isaac-weightsort:~/docker/isaaclab3-cache/ /tmp/isaaclab3-cache/
-rsync -a /tmp/isaaclab3-cache/ isaac-weightsort-2:~/docker/isaaclab3-cache/
-```
-
-**每台機器的步驟**
-
-1. 照第 3-5 節建立機器、下載 workshop、建立 image、建立 `~/run_gen3.sh`。
-2. 程式碼：`git clone` 之後要跟 Mac 上 **同一個 commit**。
-   如果 commit 還沒 push 到 GitHub，就用 git bundle 從 Mac 傳過去：
-
-   ```bash
-   # 在 Mac 上
-   git bundle create /tmp/sim.bundle groot-n1.7-force
-   scp /tmp/sim.bundle isaac-weightsort-2:~/
-   # 在新機器上
-   cd ~/Lerobot_force && git fetch ~/sim.bundle groot-n1.7-force:refs/remotes/mac/groot-n1.7-force
-   git checkout --detach mac/groot-n1.7-force
-   git log -1 --format=%h     # 要跟 Mac 上的 commit 一樣
-   ```
-
-   `generation.json` 的 `git_commit` 是機器上 repo 的 HEAD，用 rsync 同步過去的修改不會反映在裡面。
-
-3. 在 `tmux` 裡同時啟動 2 個，**每個用不同的 seed**，啟動間隔 20 秒以上：
-
-   ```bash
-   tmux new -s gen
-   # 例：第 k 台機器用 seed 100*k 和 100*k+1（第 1 台 100、101；第 2 台 200、201 ...）
-   K=2
-   nohup ~/run_gen3.sh --sessions 12 --seed $((100*K))   --max_sessions_failed 1000 > ~/collect_$((100*K)).log   2>&1 &
-   sleep 30
-   nohup ~/run_gen3.sh --sessions 12 --seed $((100*K+1)) --max_sessions_failed 1000 > ~/collect_$((100*K+1)).log 2>&1 &
-   ```
-
-   - **不要加 `--keep_failed`**：正式資料只留成功的 episode。
-   - `--max_sessions_failed` 要調大：預設 5，失敗 5 個 session 就整個停掉。
-   - 間隔 20 秒以上：輸出資料夾用秒做名稱，同一秒啟動兩個會撞名，第二個直接報錯。
-   - `--sessions`：2 小時大約 12 個（同時跑 2 個時）。不要中途用 `docker kill` 停，資料集要正常結束才會寫完整。
-   - seed 決定疊放順序和抖動，**所有機器的所有程式都要用不同的 seed**，並記下來。
-
-4. 進度：`grep -E "trial|Wrote" ~/collect_*.log`。每個程式最後一行是 `Wrote ... (N episodes)`。
-
-**合併資料**：每個程式各寫一個資料集（`outputs/sim_weight_sort/<時間戳>/dataset`）。
-全部拿回 Mac（第 8 節）之後，用 repo 內的工具合併。這個 repo 用 conda 的 `lerobot` 環境（`uv.toml` 設定 uv 不管理 venv），
-所以直接用 conda 環境裡的指令，不要用 `uv run`：
-
-```bash
-conda activate lerobot
-lerobot-aggregate-datasets \
-  --src_repo_ids="[local/ws_a, local/ws_b]" \
-  --src_roots="[outputs/sim_weight_sort/<時間戳1>/dataset, outputs/sim_weight_sort/<時間戳2>/dataset]" \
-  --dst_repo_id=local/weight_sort_sim_all --dst_root=outputs/sim_weight_sort_all
-```
-
-- `src_repo_ids` 和 `src_roots` 的個數要一樣，名稱隨便取但不能重複。`dst_root` 要是還不存在的資料夾。
-- 2026-12-07 實測：兩個資料集（23 + 24 段）合併成 47 段、24977 幀，episode 編號重新連續排好，可以用 `LeRobotDataset` 讀。
-- 出現 `Could not load libtorchcodec` 的長警告不影響，會自動改用 pyav 解碼。
-
-**模擬裡的簡化（寫在每次的 `generation.json`）**
-
-- `held_box_attached`：盒子從抬起到鬆開是固定在夾爪上的（模擬裡夾爪會把圓形盒身慢慢擠出去）。
-  固定之前會用接觸感測器確認兩個夾爪都壓在盒子上（各 > `attach_min_force_n`）。
-- `stack_pinned_during_pick`：夾取時疊放處的盒子暫時加重 100 倍，不會被夾爪推動或擠歪。
-- 夾住時夾爪讀數約 56-57，真機 E033 約 28-32，兩邊的對應還沒校正。
+- `held_box_attached`：盒子先靠夾爪真的夾起來；抬起後確認盒子還在兩爪之間、兩爪的接觸力都超過 `attach_min_force_n`（5 N），才固定在夾爪上直到鬆開。沒通過就算夾取失敗。
+- `stack_pinned_during_pick`：夾取時疊放處的盒子暫時加重 100 倍，不會被夾爪推動。
+- 夾爪讀數和真機還沒校正：模擬夾住時約 46-49，真機 E033 約 28-32。
 
 ## 7. 檢查結果
 
@@ -368,6 +361,75 @@ ls -la outputs/sim_weight_sort/<時間戳>/dataset/videos/*/chunk-000/
 open outputs/sim_weight_sort/<時間戳>/dataset/videos/observation.images.front/chunk-000/*.mp4
 open outputs/sim_weight_sort/<時間戳>/dataset/videos/observation.images.wrist/chunk-000/*.mp4
 ```
+
+### 8.1 合併所有資料，上傳到 Hugging Face
+
+全部機器的資料都拿回 Mac 之後（6.4 的 E），在 **Mac** 上做。這個 repo 用 conda 的 `lerobot` 環境（`uv.toml` 設定 uv 不管理 venv），
+所以下面都在 `conda activate lerobot` 之後執行，不要用 `uv run`。
+
+**1. 登入 Hugging Face**（一次就好）
+
+到 <https://huggingface.co/settings/tokens> 建一個 **Write** token，然後：
+
+```bash
+conda activate lerobot
+hf auth login            # 貼上 token
+hf auth whoami           # 確認帳號
+```
+
+**2. 合併成一個資料集**
+
+每個程式各寫一個資料集（`outputs/sim_weight_sort/<時間戳>/dataset`），訓練只讀一個，所以先合併。
+`HF_USER` 換成你的帳號；`dst_root` 必須是還不存在的資料夾。
+
+```bash
+HF_USER=<你的 hf 帳號>
+DST=outputs/sim_weight_sort_all_$(date +%Y%m%d)
+ROOTS=$(ls -d outputs/sim_weight_sort/2*/dataset | paste -sd, -)
+IDS=$(ls -d outputs/sim_weight_sort/2*/dataset | awk -F/ '{printf "%slocal/run_%s", (NR>1?",":""), $3}')
+echo "合併 $(echo $ROOTS | tr , '\n' | wc -l) 個資料集"
+lerobot-aggregate-datasets \
+  --src_repo_ids="[$IDS]" --src_roots="[$ROOTS]" \
+  --dst_repo_id=$HF_USER/weight_sort_sim --dst_root=$DST
+```
+
+- 只有一個資料集時不用合併（工具至少要兩個），下一步的 `DST` 直接用那個 `outputs/sim_weight_sort/<時間戳>/dataset`。
+- 出現 `Could not load libtorchcodec` 的長警告不影響，會自動改用 pyav。
+- 2026-12-07 實測：兩個資料集（23 + 24 段）合併成 47 段、24977 幀，可以用 `LeRobotDataset` 讀。
+
+**3. 確認合併結果**
+
+```bash
+python -c "
+import json; i = json.load(open('$DST/meta/info.json'))
+print('episodes', i['total_episodes'], 'frames', i['total_frames'], 'fps', i['fps'])
+print(list(i['features']))"
+```
+
+episode 數要等於所有 `Wrote ... (N episodes)` 的 N 加起來。
+
+**4. 上傳（私人資料集）**
+
+用 LeRobot 自己的上傳，它會一起建立 LeRobot 讀資料集需要的版本 tag（`hf upload` 不會）：
+
+```bash
+python - <<PY
+from lerobot.datasets import LeRobotDataset
+ds = LeRobotDataset("$HF_USER/weight_sort_sim", root="$DST")
+print(ds.meta.total_episodes, "episodes")
+ds.push_to_hub(private=True, upload_large_folder=True)
+PY
+```
+
+- 上傳完到 `https://huggingface.co/datasets/<你的 hf 帳號>/weight_sort_sim` 確認是 **Private**、episode 數正確。
+- 在別的機器（例如 Brev 訓練機）讀的時候用 `--dataset.repo_id=<你的 hf 帳號>/weight_sort_sim`，要有能讀私人資料集的 token。
+- 每次合併上傳用了哪些 run（時間戳）、哪些 seed、哪個 commit，記下來。
+
+【未驗證】第 4 步的上傳還沒實際跑過。
+
+**實機資料不要跟模擬資料合併**：實機錄的 `observation.state` 是 124 維（還有電流、負載等）加上 `observation.hpi`，
+模擬只有 6 維，欄位不同，合併工具會拒絕。實機資料另外上傳成自己的資料集（`docs/project/THOR_TODO.md` §8）。
+兩者要一起訓練的話，要先決定怎麼對齊欄位。
 
 ## 9. 收尾：停機或刪除
 

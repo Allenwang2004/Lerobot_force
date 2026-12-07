@@ -125,6 +125,19 @@ def test_place_reaches_both_levels(planner: Planner, side: str, n_already: int):
     ]
 
 
+def test_place_ends_at_next_ready_pose(planner: Planner):
+    """Between boxes the arm goes from the place straight to the next pick's ready pose, and the next
+    pick starts there without a move back toward the rest pose (user, 2026-12-07)."""
+    lay = TaskLayout()
+    weigh = np.array([-38.37, -1.80, 63.25, -44.35, 90.77, 0.0])
+    ready = planner.ready_pose(lay.stack_grasp_point(3))
+    place = planner.place(lay.zone_place_point("left", 0), start=weigh, task="", rest=ready)
+    assert [s.name for s in place.segments][-2:] == ["to_ready", "ready"]
+    np.testing.assert_allclose(place.targets[-1], ready)
+    pick = planner.pick(lay.stack_grasp_point(3), start=place.targets[-1])
+    assert [s.name for s in pick.segments][:3] == ["start", "to_pregrasp", "open"]
+
+
 def test_motions_are_smooth(planner: Planner):
     motion = planner.pick(TaskLayout().stack_grasp_point(4))
     arm_step = np.abs(np.diff(motion.targets[:, :5], axis=0)).max()
@@ -185,11 +198,14 @@ def test_session_does_not_sweep_through_boxes(planner: Planner, order_g: tuple[i
                 offset_tcp=offset,
             )
         )
+        # Ends at the next pick's ready pose, the last place at the rest pose.
+        end = planner.ready_pose(lay.stack_grasp_point(n - 1)) if n > 1 else REST_POSE_SIM
         place = planner.place(
             lay.zone_place_point(t.side, t.n_already_in_zone),
             start=WEIGH_POSE,
             task="",
             clear_z=lay.clear_tcp_z(n - 1, zones),
+            rest=end,
         )
         before = obstacles(lay, n - 1, zones)
         zones[t.side] += 1
@@ -201,8 +217,9 @@ def test_session_does_not_sweep_through_boxes(planner: Planner, order_g: tuple[i
                 )
             if s.name == "retreat":
                 hits.append(check_segment(kin, lay, s.name, s.targets, before, holding=False))
-            if s.name in ("clear", "turn", "to_rest"):
+            if s.name in ("clear", "turn", "to_rest", "to_ready"):
                 hits.append(check_segment(kin, lay, s.name, s.targets, after, holding=False))
-        q = REST_POSE_SIM.copy()
+        q = place.targets[-1].copy()
+    np.testing.assert_allclose(q, REST_POSE_SIM)
     hits = [h for h in hits if h is not None]
     assert not hits, [(h.segment, round(h.depth_m, 3)) for h in hits]

@@ -99,7 +99,7 @@ JAW_PAD_STATIC_FRICTION = 1.2
 JAW_PAD_DYNAMIC_FRICTION = 1.0
 
 
-def robot_cfg(asset_dir: Path) -> ArticulationCfg:
+def robot_cfg(asset_dir: Path, gripper_effort_nm: float = GRIPPER_EFFORT_NM) -> ArticulationCfg:
     """Workshop assets/so101.py SO101_CFG: same USD, gains and initial pose."""
 
     def act(joint: str, stiffness: float, damping: float, effort: float = 30.0) -> ImplicitActuatorCfg:
@@ -143,7 +143,7 @@ def robot_cfg(asset_dir: Path) -> ArticulationCfg:
             # Workshop: effort 30 N m, effectively unlimited; closing on a box it then drove the jaw
             # into the box. The real follower limits the gripper to 50 % torque and 25 % when
             # overloaded (so_follower.py), on an STS3215 of roughly 2-3 N m stall: about 1 N m here.
-            "gripper": act("Jaw", 4, 0.3, effort=GRIPPER_EFFORT_NM),
+            "gripper": act("Jaw", 4, 0.3, effort=gripper_effort_nm),
         },
     )
 
@@ -267,7 +267,12 @@ class WeightSortEnvCfg(ManagerBasedRLEnvCfg):
         self.episode_length_s = 600.0
 
 
-def make_env_cfg(layout: TaskLayout, workshop_asset_dir: Path, box_asset_dir: Path) -> WeightSortEnvCfg:
+def make_env_cfg(
+    layout: TaskLayout,
+    workshop_asset_dir: Path,
+    box_asset_dir: Path,
+    gripper_effort_nm: float = GRIPPER_EFFORT_NM,
+) -> WeightSortEnvCfg:
     """Workshop scene (lightbox, mat, robot, cameras) plus a riser and four boxes.
 
     Box ``i`` has mass ``layout.masses_kg[i]``; their order in the stack is set per session.
@@ -275,7 +280,7 @@ def make_env_cfg(layout: TaskLayout, workshop_asset_dir: Path, box_asset_dir: Pa
     """
     cfg = WeightSortEnvCfg()
     scene = cfg.scene
-    scene.robot = robot_cfg(workshop_asset_dir)
+    scene.robot = robot_cfg(workshop_asset_dir, gripper_effort_nm)
     scene.lightstudio = AssetBaseCfg(
         prim_path="{ENV_REGEX_NS}/LightStudio",
         spawn=sim_utils.UsdFileCfg(usd_path=str(workshop_asset_dir / "usd/lightbox-simple.usd")),
@@ -397,7 +402,7 @@ class WeightSortScene:
 
         In simulation the pivoting jaw slowly squeezes the round body out toward the jaw tips, even
         with the arm still, so a box gripped with real contacts slid out within about a second
-        (2026-12-07). Attached (from the lift to the release), the box follows the gripper exactly;
+        (2026-12-07). Attached (after the lift until the release), the box follows the gripper exactly;
         the grasp and the release are still simulated with contacts. ``jaw_stop`` keeps the jaws on
         the surface meanwhile.
         """

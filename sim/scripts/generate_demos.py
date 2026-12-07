@@ -52,6 +52,9 @@ parser.add_argument(
 parser.add_argument("--speed_jitter", type=float, default=0.15, help="random +-fraction on motion durations")
 parser.add_argument("--max_sessions_failed", type=int, default=5)
 parser.add_argument(
+    "--gripper_effort_nm", type=float, default=None, help="gripper torque limit (default: isaac_env's)"
+)
+parser.add_argument(
     "--max_trials", type=int, default=None, help="debug: stop each session after this many boxes"
 )
 parser.add_argument(
@@ -113,10 +116,13 @@ ROBOT_ORANGE = (0.876, 0.317, 0.132)  # workshop palette (mdp/resets.py ROBOT_CO
 WEIGH_POSE_REAL = np.array(
     [-38.37, -1.80, 63.25, -44.35, -90.0, GRIPPER_CLOSED]
 )  # E033 pose, roll turned camera-up
-# From the lift to the release, a gripped box is attached to the gripper (see WeightSortScene.attach)
-# if its body centre is this close to the TCP and the jaws stopped on it.
+# After the lift (made by the jaws' contact alone) and until the release, a gripped box is attached to
+# the gripper (see WeightSortScene.attach) if its body centre is this close to the TCP and both jaws
+# press on it; otherwise the pick fails.
 ATTACH_MAX_GAP_M = 0.045
-ATTACH_MIN_FORCE_N = 0.1  # normal contact force each jaw must press on the box with
+# Normal contact force each jaw must press on the box with. 5 N (user, 2026-12-07): held boxes had
+# 9-39 N per jaw; one at 2.4 N on the moving jaw fell off the stack at the place.
+ATTACH_MIN_FORCE_N = 5.0
 ATTACH_MIN_JAW = 20.0  # real gripper units; 44-57 on the body, about 0 closed on nothing
 PLACE_TOL_XY_M = 0.015
 PLACE_TOL_Z_M = 0.008
@@ -248,19 +254,26 @@ def log_box(scene: WeightSortScene, box: int, where: str) -> None:
     )  # fmt: skip
 
 
-def run_logged(rec: Recorder, scene: WeightSortScene, box: int, motion: Motion, task: str) -> None:
+def run_logged(rec: Recorder, scene: WeightSortScene, box: int, motion: Motion, task: str) -> dict | None:
     """Run a motion segment by segment, logging the box after each one, and how far the other boxes
-    (stack and zones; they should not move) have moved since the motion started."""
+    (stack and zones; they should not move) have moved since the motion started.
+
+    Returns the attach check made right after the pick's "lift" (see ``attach_if_held``), else None.
+    """
     others = [i for i in range(len(scene.layout.masses_kg)) if i != box]
     start = {i: scene.box_pose_urdf(i)[0] for i in others}
+    attach = None
     for seg in motion.segments:
         if seg.name == "lift":
-            attach_if_held(scene, box)  # before restoring its mass, so it is never squeezed light
-            scene.unpin([box])
+            scene.unpin([box])  # lifted by the jaws' contact alone
         if seg.name == "loosen" and scene.attached is not None:  # the place's release
             scene.detach()
         rec.run(seg.targets, task)
         log_box(scene, box, seg.name)
+        if seg.name == "lift":
+            # Attached only once the jaws have lifted it, so a box that was not gripped by both
+            # jaws stays behind and the pick fails (user, 2026-12-07).
+            attach = attach_if_held(scene, box)
         moved = []
         for i in others:
             origin, z_axis = scene.box_pose_urdf(i)
@@ -275,11 +288,12 @@ def run_logged(rec: Recorder, scene: WeightSortScene, box: int, motion: Motion, 
             (actual - seg.targets[-1]).round(1),
             rec.bias[:5].round(1),
         )
+    return attach
 
 
-def attach_if_held(scene: WeightSortScene, box: int) -> None:
+def attach_if_held(scene: WeightSortScene, box: int) -> dict:
     """Attach ``box`` to the gripper if both jaws press on it (ATTACH_MIN_FORCE_N each) and it sits
-    between them (ATTACH_MAX_GAP_M, ATTACH_MIN_JAW)."""
+    between them (ATTACH_MAX_GAP_M, ATTACH_MIN_JAW). Returns the check (forces in N, gap in m)."""
     centre, _ = body_centre(scene, box)
     gap = np.linalg.norm(centre - scene.tcp_urdf()[:3, 3])
     jaw = scene.jaw_real()
@@ -291,6 +305,13 @@ def attach_if_held(scene: WeightSortScene, box: int) -> None:
         "    attached %s (gap %.1f mm, jaw %.1f, force on box %d: fixed jaw %.2f N, moving jaw %.2f N; all %s)",
         scene.attached is not None, 1000 * gap, jaw, box, fixed, moving, forces.round(2).tolist(),
     )  # fmt: skip
+    return {
+        "attached": scene.attached is not None,
+        "gap_m": float(gap),
+        "jaw_real": float(jaw),
+        "force_fixed_jaw_n": float(fixed),
+        "force_moving_jaw_n": float(moving),
+    }
 
 
 def body_centre(scene: WeightSortScene, index: int) -> tuple[np.ndarray, np.ndarray]:
@@ -325,7 +346,8 @@ def run_session(
     if args.first_trial:
         rec.hold(REST_POSE_SIM, 1.0)  # let them settle
     last = None if args.max_trials is None else args.first_trial + args.max_trials
-    for trial in schedule[args.first_trial : last]:
+    trials = schedule[args.first_trial : last]
+    for k, trial in enumerate(trials):
         box = order[trial.index]
         planner.cfg.time_scale = 1.0 + rng.uniform(-args.speed_jitter, args.speed_jitter)
         # Pick: plan on the box as it actually rests now.
@@ -337,12 +359,13 @@ def run_session(
             logger.warning("session %d trial %d: no pick plan (%s)", session, trial.index, err)
             return False
         # The stack stays put while the top box is gripped, and the boxes under it while it is lifted
-        # (WeightSortScene.pin; run_logged releases the top box at the lift).
+        # (WeightSortScene.pin; run_logged releases the top box at the lift and attaches it after).
         scene.pin(order[trial.index :])
-        run_logged(rec, scene, box, pick, pick.task)
+        attach = run_logged(rec, scene, box, pick, pick.task)
         scene.unpin()
         lifted, _ = body_centre(scene, box)
-        ok_pick = lifted[2] - z0 > LIFT_MIN_M
+        attached = attach is not None and attach["attached"]
+        ok_pick = attached and lifted[2] - z0 > LIFT_MIN_M
         jaw_real = float(sim_to_real(scene.joints_sim())[5])
         entry = {
             "session": session,
@@ -353,6 +376,7 @@ def run_session(
             "pick_ok": bool(ok_pick),
             "lift_m": float(lifted[2] - z0),
             "jaw_holding_real": jaw_real,
+            "attach_after_lift": attach,
         }
         if not ok_pick:
             discard_episode(rec)
@@ -382,9 +406,14 @@ def run_session(
         try:
             # Lift over the remaining stack and both zones before crossing to the target zone.
             in_zone = {side: sum(1 for t in done if t.side == side) for side in ("left", "right")}
+            # Another box to pick: end at its ready pose instead of the rest pose (user, 2026-12-07).
+            end = REST_POSE_SIM
+            if k + 1 < len(trials):
+                end = planner.ready_pose(body_centre(scene, order[trials[k + 1].index])[0])
             place: Motion = planner.place(
                 target,
                 start=WEIGH_POSE_REAL,
+                rest=end,
                 task=f"Place the object in the {trial.side} bin",
                 clear_z=lay.clear_tcp_z(trial.n_left_in_stack - 1, in_zone),
                 offset_tcp=offset_tcp,
@@ -397,7 +426,7 @@ def run_session(
             log.append(entry)
             return False
         run_logged(rec, scene, box, place, place.task)
-        rec.hold(REST_POSE_SIM, 0.5)
+        rec.hold(place.targets[-1], 0.5)
         placed.append((box, target))
         done.append(trial)
         errors = []
@@ -424,7 +453,7 @@ def run_session(
             return False
         rec.log_timing("episode")
         rec.dataset.save_episode()
-        q = REST_POSE_SIM.copy()
+        q = place.targets[-1].copy()
         logger.info(
             "session %d trial %d: %s g -> %s ok",
             session,
@@ -476,7 +505,8 @@ def main() -> None:
 
     layout = TaskLayout()
     workshop_assets = args.workshop_dir / "source/sim_to_real_so101/assets"
-    env_cfg = make_env_cfg(layout, workshop_assets, run_dir / "assets")
+    effort = {} if args.gripper_effort_nm is None else {"gripper_effort_nm": args.gripper_effort_nm}
+    env_cfg = make_env_cfg(layout, workshop_assets, run_dir / "assets", **effort)
     env_cfg.seed = args.seed
     # Render once per recorded frame (the cameras are read once per frame); the default renders
     # every env step, i.e. twice per frame at 60 Hz control.
@@ -516,7 +546,7 @@ def main() -> None:
         "layout": dataclasses.asdict(scene.layout),
         "motion": dataclasses.asdict(planner.cfg),
         "world_from_urdf": scene.world_from_urdf.tolist(),
-        "held_box_attached": "from the lift to the release",  # see WeightSortScene.attach
+        "held_box_attached": "after the lift, if both jaws press on it, to the release; else pick failed",  # see WeightSortScene.attach
         "stack_pinned_during_pick": "x100 mass: gripped box until the lift, boxes below until lifted",
         "attach_max_gap_m": ATTACH_MAX_GAP_M,
         "attach_min_jaw": ATTACH_MIN_JAW,
