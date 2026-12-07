@@ -348,7 +348,7 @@ docker run --rm -it --gpus all --shm-size=16g \
 | 方法 | 資料集 | 內容 |
 |---|---|---|
 | A（分段，三個指令） | 模擬 `coconut19/weight_sort_sim` + 實機 `<hf 帳號>/weight_sort_split`，合併成一個 | state 6 維 |
-| B1（整段，一個指令 + 輕重欄位） | 只用實機 `<hf 帳號>/weight_sort_full_flags` | state 8 維：6 個關節角度 + `weighed`、`is_heavy` |
+| B1（整段，一個指令 + 輕重欄位） | 只用實機 `<hf 帳號>/weight_sort_full_flags` | state 10 維：6 個關節角度 + shoulder_lift、elbow_flex 速度（`.vel_hw`，deg/s）+ `weighed`、`is_heavy` |
 
 - 實機資料要先用 `REAL_DATA_COLLECTION.md` §6 的腳本轉換：錄下來的 `observation.state` 是 124 維、關節角度不在最前面，N1.7 的相對動作會拿 state 的前 6 維當關節角度，直接拿來訓練會算錯。
 - A 的合併：`lerobot-aggregate-datasets --src_repo_ids="[coconut19/weight_sort_sim, <hf 帳號>/weight_sort_split]" --dst_repo_id=<hf 帳號>/weight_sort_mixed ...`（用法見 `sim/BREV.md` §8.1 第 4 步）。【未驗證】模擬和實機影片的編碼可能不同，合併時影片時間基準不同會失敗（模擬合併時遇過，`sim/BREV.md` §8.1 有處理方法）。
@@ -425,7 +425,7 @@ python scripts/hpi_sort_by_weight.py \
   --strategy.classifier_path=outputs/weight_classifier/<時間>/model.json   # 不給就用秤重 session 的門檻
 ```
 
-- `episode_format=full`：夾取和放置都用「Sort the object by weight」；程式在 state 後面接 `weighed`、`is_heavy`：夾取時 (0, 0)，分類完 (1, 輕重)，下一個物品歸零。要用 `--variant=V0`（預設）。
+- `episode_format=full`：夾取和放置都用「Sort the object by weight」；程式組出 10 維 state（6 個關節角度、shoulder_lift 和 elbow_flex 的速度、`weighed`、`is_heavy`），和 `flags` 資料集一樣：夾取時 (0, 0)，分類完 (1, 輕重)，下一個物品歸零。要用 `--variant=V0`（預設）。
 - `--strategy.classifier_path` 兩種方法都能用；trials.csv 的 `z_score` 欄位這時是 log-odds，`delta` 是「重」的機率。
 - `--strategy.heavy_bin` 要和錄資料時一樣（整段錄製預設 `right`）。
 - `--strategy.keep_grip_while_weighing=true`（預設）：秤重時夾爪維持模型夾住時的指令，跟整段錄製一樣；E033 的做法是夾到 `gripper_close_pos`，設 false 可以恢復。
@@ -440,7 +440,7 @@ python scripts/hpi_sort_by_weight.py \
 ```
 
 - 整條 episode 都由模型控制，程式不接手：夾起來（同樣的 8 cm 規則）之後，程式開始餵力估計；手臂到秤重姿勢（5 個關節都在 5° 內）後，
-  看夾爪高度：上升 6 cm 以上、回到原高度 1.5 cm 內、靜止 0.3 秒，就算這一下做完。依高度切出往上、往下，丟給分類器，旗標改成 (1, 輕重)，
+  看夾爪高度：上升 6 cm 以上、再回到原高度 1 cm 內，就算這一下做完（不等靜止，跟資料集裡 `weighed` 在往下結束就變 1 對齊）。依高度切出往上、往下，丟給分類器，旗標改成 (1, 輕重)，
   模型接著放置（`--strategy.place_duration_s` 秒）。
 - 到秤重姿勢後 `--strategy.policy_weigh_timeout_s`（20 秒）內沒有完整的一下 → 這次算失敗；整條上限 `--strategy.policy_episode_timeout_s`（90 秒）。
 - 空夾爪參考還是用程式做的秤重（開始時、每 10 次），也依高度切，跟錄資料時一樣。

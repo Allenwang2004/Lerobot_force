@@ -4,8 +4,9 @@ Two outputs, used by the two training methods (docs/project/TODO_weight_sorting.
 
   split  "Pick up the object" + "Place the object in the left/right bin" episodes; the move to the
          weigh pose and the weighing strokes are left out (method A, sim and real).
-  flags  The full episodes with ``weighed`` and ``is_heavy`` appended to ``observation.state``:
-         (0, 0) until the end of the weighing, then (1, is_heavy) (method B1, real only).
+  flags  The full episodes with joint velocities, ``weighed`` and ``is_heavy`` appended to the
+         positions in ``observation.state``: (0, 0) until the last down move of the weighing
+         ends, then (1, is_heavy) (method B1, real only; see ``flag_outputs``).
 
 Frame ranges come from the ``segments`` of each episode (sim: ``generation.json``; real:
 ``weight_sort_episodes.jsonl``, see ``weight_sort_episode.py``). LeRobot has no frame-slicing
@@ -82,27 +83,43 @@ def split_outputs(entries: list[dict[str, Any]]) -> list[OutputEpisode]:
 
 
 def flag_outputs(
-    entries: list[dict[str, Any]], task: str, keep_strokes: int | None = None
+    entries: list[dict[str, Any]],
+    task: str,
+    keep_strokes: int | None = None,
+    pre_stroke_hold_s: float | None = None,
 ) -> list[OutputEpisode]:
-    """Whole episodes with (weighed, is_heavy) = (0, 0) before the weighing ends, then (1, is_heavy).
+    """Whole episodes with (weighed, is_heavy) = (0, 0) until the last kept down move ends, then
+    (1, is_heavy).
+
+    ``weighed`` flips where the last down move ends, not after the hold that follows: otherwise the
+    arm resting at the weigh pose before the first stroke and after the last one would look the
+    same to the policy (both 0) although one goes up next and the other goes to the place.
 
     ``keep_strokes`` (e.g. 1) cuts out the later weighing strokes (``stroke_blocks`` of the entry),
-    so the episode weighs only that many times; None keeps them all.
+    so the episode weighs only that many times; None keeps them all. ``pre_stroke_hold_s`` keeps
+    only that much of the rest at the weigh pose before the first stroke (recorded: warm-up plus a
+    hold, 2.5 s); the end of the rest is cut, the arm is still there. None keeps it all.
     """
     out = []
     for i, entry in enumerate(entries):
+        blocks = entry["stroke_blocks"]
+        n_kept = len(blocks) if keep_strokes is None else keep_strokes
+        if not 1 <= n_kept <= len(blocks):
+            raise ValueError(f"keep_strokes must be 1..{len(blocks)}")
         drop: list[tuple[int, int]] = []
-        if keep_strokes is not None:
-            blocks = entry["stroke_blocks"]
-            if keep_strokes < 1 or keep_strokes > len(blocks):
-                raise ValueError(f"keep_strokes must be 1..{len(blocks)}")
-            if keep_strokes < len(blocks):
-                drop = [(blocks[keep_strokes][0], blocks[-1][1])]
-        weigh_end = int(entry["segments"]["weigh"][1])
+        if pre_stroke_hold_s is not None:
+            weigh = entry["weigh"]
+            first_move = blocks[0][0] + int(round(weigh["hold_s"] * weigh["fps"]))
+            keep_until = int(entry["segments"]["weigh"][0]) + int(round(pre_stroke_hold_s * weigh["fps"]))
+            if keep_until < first_move:
+                drop.append((keep_until, first_move))
+        if n_kept < len(blocks):
+            drop.append((blocks[n_kept][0], blocks[-1][1]))
+        weighed_from = int(blocks[n_kept - 1][1])  # the last kept down move ends here
         heavy = float(bool(entry["is_heavy"]))
 
-        def flags(frame: int, weigh_end: int = weigh_end, heavy: float = heavy) -> tuple[float, float]:
-            return (1.0, heavy) if frame >= weigh_end else (0.0, 0.0)
+        def flags(frame: int, weighed_from: int = weighed_from, heavy: float = heavy) -> tuple[float, float]:
+            return (1.0, heavy) if frame >= weighed_from else (0.0, 0.0)
 
         out.append(OutputEpisode(i, 0, int(entry["length"]), task, flags, drop))
     return out

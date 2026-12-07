@@ -8,6 +8,7 @@ from lerobot.robots.so_follower.dynamics.weigh_routine import WeighRoutineConfig
 from lerobot.robots.so_follower.leader_alignment import SO_MOTORS
 from lerobot.robots.so_follower.weight_sort_episode import (
     FLAG_NAMES,
+    VELOCITY_NAMES,
     FEATURES,
     FullEpisodeController,
     PolicyWeighMonitor,
@@ -137,14 +138,15 @@ def test_linear_joint_path_and_bins():
     assert bin_for(30.0, (30.0, 50.0), "right") == (False, "left")
 
 
-def test_weigh_flags_step_appends_flags_last():
+def test_weigh_flags_step_builds_positions_velocities_flags():
     step = WeighFlagsObservationStep()
-    obs = step.observation(_values(POSE))
-    assert obs["observation.state"].shape == (len(SO_MOTORS) + len(FLAG_NAMES),)
-    np.testing.assert_allclose(obs["observation.state"][:6], POSE)
-    assert list(obs["observation.state"][6:]) == [0.0, 0.0]
+    values = {**_values(POSE), "shoulder_lift.vel_hw": -12.0, "elbow_flex.vel_hw": 7.0}
+    state = step.observation(dict(values))["observation.state"]
+    assert state.shape == (len(SO_MOTORS) + len(VELOCITY_NAMES) + len(FLAG_NAMES),) == (10,)
+    np.testing.assert_allclose(state[:6], POSE)
+    assert list(state[6:]) == [-12.0, 7.0, 0.0, 0.0]
     step.set(weighed=True, is_heavy=True)
-    assert list(step.observation(_values(POSE))["observation.state"][6:]) == [1.0, 1.0]
+    assert list(step.observation(dict(values))["observation.state"][8:]) == [1.0, 1.0]
 
 
 def _stroke_profile(fps: float, rise_m: float = 0.1, move_s: float = 1.5, hold_s: float = 0.5):
@@ -182,10 +184,20 @@ def test_keep_one_stroke_cuts_the_later_strokes():
         "segments": {"weigh": [100, blocks[-1][1] + 3]},
         "is_heavy": True,
         "stroke_blocks": blocks,
+        "weigh": {"hold_s": cfg.hold_s, "fps": cfg.fps},
     }
     (out,) = flag_outputs([entry], "task", keep_strokes=1)
     assert out.drop == [(blocks[1][0], blocks[2][1])]
-    assert flag_outputs([entry], "task")[0].drop == []
+    # weighed flips where the kept down move ends, before the hold that follows it
+    assert out.flags(blocks[0][1] - 1) == (0.0, 0.0) and out.flags(blocks[0][1]) == (1.0, 1.0)
+    full = flag_outputs([entry], "task")[0]
+    assert (
+        full.drop == [] and full.flags(blocks[2][1]) == (1.0, 1.0) and full.flags(blocks[2][1] - 1)[0] == 0.0
+    )
+    # rest before the first stroke: 0.1 s warm-up + 0.1 s hold = 6 frames recorded, keep 3
+    (short,) = flag_outputs([entry], "task", keep_strokes=1, pre_stroke_hold_s=0.1)
+    first_up = blocks[0][0] + 3
+    assert short.drop == [(103, first_up), (blocks[1][0], blocks[2][1])]
 
 
 def test_policy_weigh_monitor_sees_the_stroke():
@@ -205,11 +217,14 @@ def test_policy_weigh_monitor_sees_the_stroke():
     feed(away, 20.0, 0.2)
     assert monitor.phase == "approach"  # not at the weigh pose yet
     z, phase = _stroke_profile(FPS)
-    for zi, ph in zip(z, phase, strict=True):
+    done_at = None
+    for i, (zi, ph) in enumerate(zip(z, phase, strict=True)):
         feed(pose, 20.0, zi, fz=1.0 if ph == "up" else 0.0)
-    for _ in range(round(0.5 * FPS)):
-        feed(pose, 20.0, z[-1])
-    assert monitor.phase == "done"
+        if done_at is None and monitor.phase == "done":
+            done_at = i
+    # done as soon as the TCP is back (within 1 cm), not after the final hold
+    last_down = int(np.flatnonzero(phase == "down")[-1])
+    assert done_at is not None and last_down - 5 <= done_at <= last_down
     rows = monitor.strokes(WEIGH.__class__(stroke_duration_s=1.5, edge_s=0.25, fps=FPS))
     assert [r["direction"] for r in rows] == ["up", "down"] and rows[0]["fz"] == 1.0
 

@@ -165,7 +165,8 @@ for i in range(12):
 python scripts/hpi_weight_sort_dataset.py split --root ~/datasets/weight_sort_full \
   --output ~/datasets/weight_sort_split --repo_id <hf 帳號>/weight_sort_split --push
 
-# B1（整段版，只用實機）：state = 6 個關節角度 + weighed + is_heavy（秤重結束前 0/0，之後 1/輕重）
+# B1（整段版，只用實機）：state 10 維 = 6 個關節角度 + shoulder_lift、elbow_flex 速度（deg/s）+ weighed + is_heavy
+#   旗標：最後一下往下結束前 0/0，之後 1/輕重
 python scripts/hpi_weight_sort_dataset.py flags --root ~/datasets/weight_sort_full \
   --output ~/datasets/weight_sort_full_flags --repo_id <hf 帳號>/weight_sort_full_flags --push
 
@@ -179,7 +180,8 @@ python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_ful
 
 ```bash
 # 把第 2、3 下剪掉（兩個剪接點手臂都停在秤重姿勢，前後接得起來）
-python scripts/hpi_weight_sort_dataset.py flags --keep_strokes 1 --root ~/datasets/weight_sort_full \
+# 並把秤重前停的 2.5 秒縮成 1 秒（剪掉後段，手臂一直停在秤重姿勢）
+python scripts/hpi_weight_sort_dataset.py flags --keep_strokes 1 --pre_stroke_hold_s 1.0 --root ~/datasets/weight_sort_full \
   --output ~/datasets/weight_sort_full_flags_1stroke --repo_id <hf 帳號>/weight_sort_full_flags_1stroke --push
 
 # 分類器改用「依夾爪高度切」的秤重段、只用第 1 下（部署時模型做的那一下也這樣切）
@@ -188,6 +190,9 @@ python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_ful
 ```
 
 - 先比較 `cv.json`：「3 下、依時間表切」（預設）和「1 下、依高度切」的正確率。1 下夠準，才值得訓練 1 下版的 B1。
+- **為什麼 state 有速度**：只秤 1 下時，手臂往上、往下會經過同樣的關節角度，模型只看一幀分不出方向；速度的正負號就是方向（E033 實機錄影：轉動時 96–97% 一致，停著時是 0）。
+- **為什麼 `weighed` 在往下結束就變 1**：不然「剛到秤重姿勢、還沒秤」和「秤完回到底部」都是停在同一個姿勢、旗標都是 0，模型分不出下一步要往上還是去放。
+- 錄法不變（還是停 2.5 秒、秤 3 下），縮短和剪掉都在做資料集時處理；分類器用的力讀數不受影響。
 - 每條的 `weight_sort_episodes.jsonl` 同時存兩種切法（`strokes` / `strokes_height`）和每一下的起訖幀（`stroke_blocks`），所以同一份資料兩種都能算。
 
 - 影片會重新編碼，要一段時間。原始的 `weight_sort_full` 不會被改。

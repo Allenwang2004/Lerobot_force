@@ -52,6 +52,10 @@ FULL_TASK = "Sort the object by weight"
 PICK_TASK = "Pick up the object"
 PLACE_TASKS = {"left": "Place the object in the left bin", "right": "Place the object in the right bin"}
 EPISODES_FILE = "weight_sort_episodes.jsonl"
+# Joint velocities in the B1 state (deg/s, the servos' Present_Velocity, no estimator needed):
+# the two joints that make the weighing stroke, so the policy sees whether it is going up or down
+# where the positions are the same both ways (real E033 recordings: sign matches the motion 96-97 %).
+VELOCITY_NAMES = ("shoulder_lift.vel_hw", "elbow_flex.vel_hw")
 FLAG_NAMES = ("weighed", "is_heavy")
 
 PICK, TO_WEIGH, WEIGH, ALIGN, PLACE = "pick", "to_weigh", "weigh", "align", "place"
@@ -457,8 +461,9 @@ class PolicyWeighMonitor:
     Phases: ``pick`` until :class:`GraspDetector` fires; ``approach`` until the arm joints are
     within ``arrive_tol_deg`` of the weigh pose; ``weigh`` while it logs the TCP height and the
     vertical forces, until the TCP has risen ``min_rise_m`` and come back within ``return_tol_m``
-    of where the weighing started, then stayed still for ``settle_s``; then ``done``. ``failed``
-    after ``timeout_s`` in ``weigh``. No hardware access: the rollout feeds every tick.
+    of where the weighing started; then ``done`` at once (the B1 data flips ``weighed`` where the
+    down move ends, not after the hold that follows). ``failed`` after ``timeout_s`` in
+    ``weigh``. No hardware access: the rollout feeds every tick.
     """
 
     weigh_pose: np.ndarray  # (6,) deg; only the five arm joints are compared
@@ -468,9 +473,7 @@ class PolicyWeighMonitor:
     lift_min_m: float = 0.08
     arrive_tol_deg: float = 5.0
     min_rise_m: float = 0.06
-    return_tol_m: float = 0.015
-    still_speed_m_s: float = 0.01
-    settle_s: float = 0.3
+    return_tol_m: float = 0.01
     timeout_s: float = 20.0
 
     def __post_init__(self) -> None:
@@ -483,7 +486,6 @@ class PolicyWeighMonitor:
         self._detector.reset()
         self.log: dict[str, list[float]] = {"t": [], "tcp_z": [], **{f: [] for f in FEATURES}}
         self._t0: float | None = None
-        self._still_since: float | None = None
 
     def update(
         self, t: float, q: np.ndarray, gripper_current: float, tcp_z: float, forces: dict[str, float]
@@ -502,17 +504,9 @@ class PolicyWeighMonitor:
             self.log["tcp_z"].append(tcp_z)
             for f in FEATURES:
                 self.log[f].append(float(forces[f]))
-            z, times = np.asarray(self.log["tcp_z"]), self.log["t"]
-            risen = z.max() - z[0] >= self.min_rise_m
-            back = abs(tcp_z - z[0]) <= self.return_tol_m
-            dt = times[-1] - times[-2] if len(z) > 1 else 0.0
-            speed = abs(z[-1] - z[-2]) / dt if dt > 0 else 0.0
-            if risen and back and speed <= self.still_speed_m_s:
-                self._still_since = t if self._still_since is None else self._still_since
-                if t - self._still_since >= self.settle_s:
-                    self.phase = "done"
-            else:
-                self._still_since = None
+            z = np.asarray(self.log["tcp_z"])
+            if z.max() - z[0] >= self.min_rise_m and abs(tcp_z - z[0]) <= self.return_tol_m:
+                self.phase = "done"
             if self.phase == WEIGH and self._t0 is not None and t - self._t0 > self.timeout_s:
                 self.phase = "failed"
         return self.phase
@@ -544,12 +538,13 @@ def load_episode_entries(dataset_root: str | Path) -> list[dict[str, Any]]:
 
 @dataclass
 class WeighFlagsObservationStep(ObservationProcessorStep):
-    """Appends ``weighed`` and ``is_heavy`` to the joint positions as ``observation.state`` (8,).
+    """Builds the B1 ``observation.state`` (10,): six joint positions (deg), the ``VELOCITY_NAMES``
+    joint velocities (deg/s), ``weighed`` and ``is_heavy``; the layout of
+    ``hpi_weight_sort_dataset.py flags``.
 
-    For the B1 policy (full episode with the weighing result as input). The rollout sets the
-    flags with :meth:`set`: (0, 0) until the weighing is classified, then (1, is_heavy) until
-    the next object. The flags come last so ``state[:6]`` still lines up with the action for
-    relative actions.
+    The rollout sets the flags with :meth:`set`: (0, 0) until the weighing is classified, then
+    (1, is_heavy) until the next object. The positions come first so ``state[:6]`` still lines up
+    with the action for relative actions.
     """
 
     weighed: float = 0.0
@@ -564,13 +559,18 @@ class WeighFlagsObservationStep(ObservationProcessorStep):
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
         obs_features = features.setdefault(PipelineFeatureType.OBSERVATION, {})
         obs_features["observation.state"] = PolicyFeature(
-            type=FeatureType.STATE, shape=(len(SO_MOTORS) + len(FLAG_NAMES),)
+            type=FeatureType.STATE, shape=(len(SO_MOTORS) + len(VELOCITY_NAMES) + len(FLAG_NAMES),)
         )
         return features
 
     def observation(self, observation: RobotObservation) -> RobotObservation:
         observation["observation.state"] = np.array(
-            [*(float(observation[f"{m}.pos"]) for m in SO_MOTORS), self.weighed, self.is_heavy],
+            [
+                *(float(observation[f"{m}.pos"]) for m in SO_MOTORS),
+                *(float(observation[name]) for name in VELOCITY_NAMES),
+                self.weighed,
+                self.is_heavy,
+            ],
             dtype=np.float32,
         )
         return observation
