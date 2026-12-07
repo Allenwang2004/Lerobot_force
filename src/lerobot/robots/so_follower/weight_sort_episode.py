@@ -56,6 +56,12 @@ EPISODES_FILE = "weight_sort_episodes.jsonl"
 # the two joints that make the weighing stroke, so the policy sees whether it is going up or down
 # where the positions are the same both ways (real E033 recordings: sign matches the motion 96-97 %).
 VELOCITY_NAMES = ("shoulder_lift.vel_hw", "elbow_flex.vel_hw")
+# Stages the B1 policy outputs after its six joint targets (one-hot, ``flags`` datasets): the
+# rollout reads them to know where the policy is in the episode and which frames are the weighing
+# stroke's up and down moves. The names do not end in ``.pos`` (the follower ignores them) and
+# contain "stage" (train with --policy.relative_exclude_joints including "stage": kept absolute).
+STAGES = ("pick", "to_weigh", "weigh_rest", "weigh_up", "weigh_top", "weigh_down", "place")
+STAGE_NAMES = tuple(f"stage/{stage}" for stage in STAGES)
 FLAG_NAMES = ("weighed", "is_heavy")
 
 PICK, TO_WEIGH, WEIGH, ALIGN, PLACE = "pick", "to_weigh", "weigh", "align", "place"
@@ -167,6 +173,73 @@ def height_strokes(
             row[f] = float(np.mean(np.asarray(forces[f])[idx]))
         rows.append(row)
     return rows
+
+
+def stage_strokes(
+    stages: list[str], t: np.ndarray, forces: dict[str, np.ndarray], edge_s: float
+) -> list[dict[str, Any]]:
+    """Stroke rows (as ``summarize_strokes``) from per-sample stage labels (``weigh_up`` /
+    ``weigh_down``, e.g. the policy's stage outputs): every up run starts a stroke, the first
+    ``edge_s`` of each run is dropped.
+
+    Args:
+        stages: (T,) stage names. t: (T,) sample times in s. forces: ``FEATURES`` -> (T,) N.
+    """
+    times = np.asarray(t, dtype=float)
+    rows: list[dict[str, Any]] = []
+    stroke, start = -1, 0
+    for i in range(1, len(stages) + 1):
+        if i < len(stages) and stages[i] == stages[start]:
+            continue
+        label = stages[start]
+        if label == "weigh_up":
+            stroke += 1
+        if label in ("weigh_up", "weigh_down") and stroke >= 0:
+            idx = np.arange(start, i)[times[start:i] >= times[start] + edge_s - 1e-9]
+            if len(idx):
+                row: dict[str, Any] = {
+                    "stroke": stroke,
+                    "direction": "up" if label == "weigh_up" else "down",
+                    "n_frames": len(idx),
+                }
+                for f in FEATURES:
+                    row[f] = float(np.mean(np.asarray(forces[f])[idx]))
+                rows.append(row)
+        start = i
+    return rows
+
+
+def stage_of_frame(entry: dict[str, Any], frame: int, n_strokes: int | None = None) -> str:
+    """Stage label of a recorded frame (``weight_sort_episodes.jsonl`` entry, source frame index).
+
+    The weighing is split by the schedule: before the first stroke and between strokes
+    ``weigh_rest``, then per stroke ``weigh_up``, ``weigh_top``, ``weigh_down``; from the end of
+    the last kept down move (``n_strokes``, None = all) the frames are ``place``, as ``weighed``
+    flips there (``weight_sort_dataset.flag_outputs``).
+    """
+    seg = entry["segments"]
+    if frame < seg["pick"][1]:
+        return "pick"
+    if frame < seg["to_weigh"][1]:
+        return "to_weigh"
+    blocks = entry["stroke_blocks"]
+    kept = len(blocks) if n_strokes is None else n_strokes
+    if frame >= blocks[kept - 1][1] or frame >= seg["weigh"][1]:
+        return "place"
+    weigh = entry["weigh"]
+    n_hold = int(round(weigh["hold_s"] * weigh["fps"]))
+    n_move = max(2, int(round(weigh["stroke_duration_s"] * weigh["fps"])))
+    for start, end in blocks:
+        if start <= frame < end:
+            k = frame - start
+            if k < n_hold:
+                return "weigh_rest"
+            if k < n_hold + n_move:
+                return "weigh_up"
+            if k < 2 * n_hold + n_move:
+                return "weigh_top"
+            return "weigh_down"
+    return "weigh_rest"
 
 
 def weighing_summaries(frames: dict[str, np.ndarray], cfg: WeighRoutineConfig) -> dict[str, Any]:
@@ -459,11 +532,17 @@ class PolicyWeighMonitor:
     """Watches a policy that weighs by itself (B1, one stroke) and says when the stroke is done.
 
     Phases: ``pick`` until :class:`GraspDetector` fires; ``approach`` until the arm joints are
-    within ``arrive_tol_deg`` of the weigh pose; ``weigh`` while it logs the TCP height and the
-    vertical forces, until the TCP has risen ``min_rise_m`` and come back within ``return_tol_m``
-    of where the weighing started; then ``done`` at once (the B1 data flips ``weighed`` where the
-    down move ends, not after the hold that follows). ``failed`` after ``timeout_s`` in
-    ``weigh``. No hardware access: the rollout feeds every tick.
+    within ``arrive_tol_deg`` of the weigh pose; ``weigh`` while it logs the TCP height, the
+    vertical forces and (``use_stages``) the policy's stage output; then ``done``, or ``failed``
+    after ``timeout_s`` in ``weigh``. No hardware access: the rollout feeds every tick.
+
+    The height check: the TCP has risen ``min_rise_m`` and come back within ``return_tol_m`` of
+    where the weighing started. Without stages it alone ends the weighing. With stages the
+    policy's stages decide (it has output ``weigh_up``, ``weigh_down`` and then ``place``) and
+    the height check must agree: done once both hold; if the height check holds but the stages
+    have not followed within ``stage_wait_s``, done on the height check alone (``done_by``
+    says which). The B1 data flips ``weighed`` where the down move ends, so neither waits for
+    the arm to settle.
     """
 
     weigh_pose: np.ndarray  # (6,) deg; only the five arm joints are compared
@@ -475,6 +554,8 @@ class PolicyWeighMonitor:
     min_rise_m: float = 0.06
     return_tol_m: float = 0.01
     timeout_s: float = 20.0
+    use_stages: bool = False
+    stage_wait_s: float = 1.0
 
     def __post_init__(self) -> None:
         self.weigh_pose = np.asarray(self.weigh_pose, dtype=float)
@@ -484,14 +565,23 @@ class PolicyWeighMonitor:
     def reset(self) -> None:
         self.phase = PICK
         self._detector.reset()
-        self.log: dict[str, list[float]] = {"t": [], "tcp_z": [], **{f: [] for f in FEATURES}}
+        self.log: dict[str, list] = {"t": [], "tcp_z": [], "stage": [], **{f: [] for f in FEATURES}}
         self._t0: float | None = None
+        self._height_done_at: float | None = None
+        self.done_by = ""
+        self.cut_by = ""
 
     def update(
-        self, t: float, q: np.ndarray, gripper_current: float, tcp_z: float, forces: dict[str, float]
+        self,
+        t: float,
+        q: np.ndarray,
+        gripper_current: float,
+        tcp_z: float,
+        forces: dict[str, float],
+        stage: str | None = None,
     ) -> str:
         """Feed one tick (time s, joints (6,) deg, raw gripper current, TCP height m, ``FEATURES``
-        forces N); returns the phase after it."""
+        forces N, the policy's current stage or None); returns the phase after it."""
         if self.phase == PICK:
             if self._detector.update(t, gripper_current, tcp_z):
                 self.phase = "approach"
@@ -502,26 +592,44 @@ class PolicyWeighMonitor:
         elif self.phase == WEIGH:
             self.log["t"].append(t)
             self.log["tcp_z"].append(tcp_z)
+            self.log["stage"].append(stage or "")
             for f in FEATURES:
                 self.log[f].append(float(forces[f]))
             z = np.asarray(self.log["tcp_z"])
-            if z.max() - z[0] >= self.min_rise_m and abs(tcp_z - z[0]) <= self.return_tol_m:
-                self.phase = "done"
+            if self._height_done_at is None and (
+                z.max() - z[0] >= self.min_rise_m and abs(tcp_z - z[0]) <= self.return_tol_m
+            ):
+                self._height_done_at = t
+            if self._height_done_at is not None:
+                if not self.use_stages:
+                    self.phase, self.done_by = "done", "height"
+                elif self._stages_done():
+                    self.phase, self.done_by = "done", "stages+height"
+                elif t - self._height_done_at >= self.stage_wait_s:
+                    self.phase, self.done_by = "done", "height (stages did not follow)"
             if self.phase == WEIGH and self._t0 is not None and t - self._t0 > self.timeout_s:
                 self.phase = "failed"
         return self.phase
 
+    def _stages_done(self) -> bool:
+        stages = self.log["stage"]
+        return bool(stages) and stages[-1] == "place" and {"weigh_up", "weigh_down"} <= set(stages)
+
     def strokes(self, cfg: WeighRoutineConfig) -> list[dict[str, Any]]:
-        """Stroke rows of the logged weighing, cut by the TCP height with the same settings as the
-        recordings (``weighing_summaries``: half the scripted stroke duration, ``cfg.edge_s``)."""
+        """Stroke rows of the logged weighing. With stages: cut where the policy said up / down
+        (as the recordings' schedule cut: classifier ``segmentation`` "schedule"), if that gives
+        both; otherwise cut by the TCP height as the recordings' height cut (half the scripted
+        stroke duration, ``cfg.edge_s``; ``segmentation`` "height"). ``cut_by`` says which."""
         log = {k: np.asarray(v) for k, v in self.log.items()}
+        forces = {f: log[f] for f in FEATURES}
+        if self.use_stages:
+            rows = stage_strokes(list(log["stage"]), log["t"], forces, cfg.edge_s)
+            if {r["direction"] for r in rows} == {"up", "down"}:
+                self.cut_by = "stages"
+                return rows
+        self.cut_by = "height"
         return height_strokes(
-            log["tcp_z"],
-            {f: log[f] for f in FEATURES},
-            self.fps,
-            min_run_s=cfg.stroke_duration_s / 2,
-            edge_s=cfg.edge_s,
-            t=log["t"],
+            log["tcp_z"], forces, self.fps, min_run_s=cfg.stroke_duration_s / 2, edge_s=cfg.edge_s, t=log["t"]
         )
 
 

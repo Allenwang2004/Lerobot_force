@@ -348,11 +348,13 @@ docker run --rm -it --gpus all --shm-size=16g \
 | 方法 | 資料集 | 內容 |
 |---|---|---|
 | A（分段，三個指令） | 模擬 `coconut19/weight_sort_sim` + 實機 `<hf 帳號>/weight_sort_split`，合併成一個 | state 6 維 |
-| B1（整段，一個指令 + 輕重欄位） | 只用實機 `<hf 帳號>/weight_sort_full_flags` | state 10 維：6 個關節角度 + shoulder_lift、elbow_flex 速度（`.vel_hw`，deg/s）+ `weighed`、`is_heavy` |
+| B1（整段，一個指令 + 輕重欄位） | 只用實機 `<hf 帳號>/weight_sort_full_flags`（秤 1 下：`..._flags_1stroke`） | state 10 維：6 個關節角度 + shoulder_lift、elbow_flex 速度（`.vel_hw`，deg/s）+ `weighed`、`is_heavy`；action 13 維：6 個關節目標 + 7 個階段 one-hot |
 
 - 實機資料要先用 `REAL_DATA_COLLECTION.md` §6 的腳本轉換：錄下來的 `observation.state` 是 124 維、關節角度不在最前面，N1.7 的相對動作會拿 state 的前 6 維當關節角度，直接拿來訓練會算錯。
 - A 的合併：`lerobot-aggregate-datasets --src_repo_ids="[coconut19/weight_sort_sim, <hf 帳號>/weight_sort_split]" --dst_repo_id=<hf 帳號>/weight_sort_mixed ...`（用法見 `sim/BREV.md` §8.1 第 4 步）。【未驗證】模擬和實機影片的編碼可能不同，合併時影片時間基準不同會失敗（模擬合併時遇過，`sim/BREV.md` §8.1 有處理方法）。
-- B1 的兩個欄位放在 state 最後面，`state[:6]` 仍是關節角度，相對動作不受影響；`action` 仍是 6 維。不用改訓練程式。
+- B1 的速度和兩個旗標放在 state 最後面，`state[:6]` 仍是關節角度。action 的 7 個階段放在 6 個關節目標後面，**訓練 B1 時要改成**
+  `--policy.relative_exclude_joints='["gripper", "stage"]'`：階段維度維持原值，不減 state（action 比 state 長也可以，前提是多出來的都被排除）。
+- B1 第一輪只有 24 條實機資料（2026-12-08），量很少；訓練不起來就補錄到 48 條，或改用 ACT。
 - 兩個方法的超參數（steps、batch size）用一樣的，比較才公平；要改先討論。
 
 ### 9.4 把模型帶回 Thor
@@ -436,11 +438,19 @@ python scripts/hpi_sort_by_weight.py \
 
 ```bash
   --strategy.episode_format=full --strategy.weigh_by=policy \
-  --strategy.classifier_path=outputs/weight_classifier/<時間>/model.json   # 必須是 --segmentation height 訓練的
+  --strategy.classifier_path=outputs/weight_classifier/<時間>/model.json
 ```
 
+- **模型有輸出階段時（13 維 action，2026-12-08）**：程式自動偵測，以模型的階段為主：模型輸出過 `weigh_up`、`weigh_down`，又輸出 `place`，
+  而且夾爪高度也確認做完了一下，才算秤完；用模型標成 `weigh_up`／`weigh_down` 的幀切往上、往下。這和錄製時的時間表切法對應，
+  所以分類器用預設的 `--segmentation schedule`、只用第 1 下訓練：`--features fz_slef_up_s0 fz_slef_down_s0 fz_up_s0 fz_down_s0`。
+- **高度檢查**：高度確認做完了一下、但模型 1 秒內還沒輸出 `place` → 照高度判定秤完；模型的階段切不出往上和往下 → 改用高度切
+  （這時分類器的切法和訓練時不一樣，trials.csv 的 `done_by`、`cut_by` 會記下來）。模型輸出 `place` 但高度還沒確認 → 繼續等，到超時就算失敗。
+- trials.csv 的 `policy_stages` 記下模型依序輸出過的階段；終端機也會印出每次階段改變。
+- 模型沒有輸出階段（舊的 8／10 維 checkpoint）時，完全照高度判斷，分類器要用 `--segmentation height` 訓練。
+
 - 整條 episode 都由模型控制，程式不接手：夾起來（同樣的 8 cm 規則）之後，程式開始餵力估計；手臂到秤重姿勢（5 個關節都在 5° 內）後，
-  看夾爪高度：上升 6 cm 以上、再回到原高度 1 cm 內，就算這一下做完（不等靜止，跟資料集裡 `weighed` 在往下結束就變 1 對齊）。依高度切出往上、往下，丟給分類器，旗標改成 (1, 輕重)，
+  （沒有階段輸出時）看夾爪高度：上升 6 cm 以上、再回到原高度 1 cm 內，就算這一下做完（不等靜止，跟資料集裡 `weighed` 在往下結束就變 1 對齊）。依高度切出往上、往下，丟給分類器，旗標改成 (1, 輕重)，
   模型接著放置（`--strategy.place_duration_s` 秒）。
 - 到秤重姿勢後 `--strategy.policy_weigh_timeout_s`（20 秒）內沒有完整的一下 → 這次算失敗；整條上限 `--strategy.policy_episode_timeout_s`（90 秒）。
 - 空夾爪參考還是用程式做的秤重（開始時、每 10 次），也依高度切，跟錄資料時一樣。

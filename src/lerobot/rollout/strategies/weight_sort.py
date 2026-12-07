@@ -40,6 +40,7 @@ from typing import Any
 
 import numpy as np
 
+from lerobot.processor import TransitionKey
 from lerobot.robots.so_follower.weight_sort_episode import GraspDetector
 from lerobot.utils.cycle_timer import CycleTimer
 
@@ -200,12 +201,13 @@ class WeightSortStrategy(BaseStrategy):
 
     config: WeightSortStrategyConfig
     _classifier: Any = None  # WeightClassifier when --strategy.classifier_path is set
+    _policy_stages = False  # the B1 checkpoint also outputs the stage one-hot (STAGE_NAMES)
     _flags: Any = None  # WeighFlagsObservationStep in the full-episode format
 
     TRIAL_FIELDS = [
         "trial", "wall_time", "label", "true_mass_g", "pick_ok", "pick_s", "weigh_attempts",
         "verdict", "z_score", "decided", "bin", "delta", "empty_ref_trial", "place_task", "pick_clip",
-        "policy_strokes",
+        "policy_strokes", "done_by", "cut_by", "policy_stages",
     ]
 
     def setup(self, ctx: RolloutContext) -> None:
@@ -286,8 +288,29 @@ class WeightSortStrategy(BaseStrategy):
                         len(self._reference.baseline_deltas), len(self._reference.heavy_deltas),
                         sep["light_mean"], sep["heavy_mean"], sep["threshold"], sep["separation_sd"])
 
+        self._policy_stages = False
         if cfg.uses_policy:
+            self._policy_stages = self._attach_stage_outputs(ctx)
             self._init_engine(ctx)
+
+    @staticmethod
+    def _attach_stage_outputs(ctx: RolloutContext) -> bool:
+        """If the checkpoint's action is the six joint targets plus the stage one-hot, label the
+        extra dims with ``STAGE_NAMES`` so ``send_next_action`` passes them through (the follower
+        only takes ``.pos`` keys) and the strategy can read them. Returns whether it did."""
+        from lerobot.robots.so_follower.weight_sort_episode import STAGE_NAMES
+
+        policy_cfg = getattr(ctx.runtime.cfg, "policy", None)
+        action_ft = (getattr(policy_cfg, "output_features", None) or {}).get("action")
+        keys = ctx.data.ordered_action_keys
+        if action_ft is None or action_ft.shape[0] != len(keys) + len(STAGE_NAMES):
+            return False
+        names = getattr(policy_cfg, "action_feature_names", None)
+        if names and tuple(names[-len(STAGE_NAMES) :]) != STAGE_NAMES:
+            raise ValueError(f"The checkpoint's extra action dims are {names[len(keys):]}, not {STAGE_NAMES}")
+        keys.extend(STAGE_NAMES)
+        logger.info("The policy outputs its stage (%d extra action dims)", len(STAGE_NAMES))
+        return True
 
     def _load_clips(self) -> dict[str, Any]:
         from lerobot.robots.so_follower.trajectory_replay import load_replay_clip
@@ -496,9 +519,16 @@ class WeightSortStrategy(BaseStrategy):
         robot = ctx.hardware.robot_wrapper
         interpolator = self._require_interpolator()
         monitor = PolicyWeighMonitor(
-            self._weigh_pose, ctx.runtime.cfg.fps, cfg.holding_min_gripper_current, cfg.grasp_hold_s,
-            cfg.lift_min_m, timeout_s=cfg.policy_weigh_timeout_s,
+            self._weigh_pose,
+            ctx.runtime.cfg.fps,
+            cfg.holding_min_gripper_current,
+            cfg.grasp_hold_s,
+            cfg.lift_min_m,
+            timeout_s=cfg.policy_weigh_timeout_s,
+            use_stages=self._policy_stages,
         )
+        stage = None
+        stages_seen: list[str] = []
         joints = [self._motors().index(j) for j in STROKE_JOINTS]
         assert self._flags is not None
         self._flags.set(weighed=False, is_heavy=False)
@@ -520,7 +550,12 @@ class WeightSortStrategy(BaseStrategy):
                 obs_processed = self._process_observation_and_notify(ctx.processors, obs)
                 if self._handle_warmup(ctx.runtime.cfg.use_torch_compile, timer):
                     continue
-                send_next_action(obs_processed, obs, ctx, interpolator, timer)
+                sent = send_next_action(obs_processed, obs, ctx, interpolator, timer)
+                if self._policy_stages and sent is not None:
+                    stage = _stage_from_action(sent[TransitionKey.ACTION])
+                    if not stages_seen or stages_seen[-1] != stage:
+                        stages_seen.append(stage)
+                        logger.info("Policy stage: %s (%.1f s)", stage, elapsed)
                 q = np.array([float(obs[f"{m}.pos"]) for m in self._motors()])
                 pos, jac = tcp_jacobian_z(q, self._pin_ctx)
                 forces = {}
@@ -530,7 +565,9 @@ class WeightSortStrategy(BaseStrategy):
                     forces = {"fz": float(est["tcp/wrench/fz"]),
                               "fz_slef": vertical_force_from_joints(tau, jac[2, joints])}
                 previous = phase
-                phase = monitor.update(elapsed, q, float(obs["gripper.current_raw"]), float(pos[2]), forces)
+                phase = monitor.update(
+                    elapsed, q, float(obs["gripper.current_raw"]), float(pos[2]), forces, stage
+                )
                 if previous == "pick" and phase == "approach":
                     self._weigh_pipeline.reset()
                     row.update(pick_ok=1, pick_s=round(elapsed, 2))
@@ -555,13 +592,23 @@ class WeightSortStrategy(BaseStrategy):
                         delta=round(p_heavy, 4),
                         place_task=cfg.full_task,
                         policy_strokes=len({r["stroke"] for r in strokes}),
+                        done_by=monitor.done_by,
+                        cut_by=monitor.cut_by,
                     )
-                    logger.info("Policy stroke done: %s -> %s bin", decided, bin_name)
+                    logger.info(
+                        "Policy stroke done (%s, cut by %s): %s -> %s bin",
+                        monitor.done_by,
+                        monitor.cut_by,
+                        decided,
+                        bin_name,
+                    )
                 timer.wait()
         finally:
             engine.pause()
             self.hold_control_state(ctx.hardware)
         row.setdefault("pick_ok", 0)
+        if stages_seen:
+            row["policy_stages"] = " ".join(stages_seen)
 
     def _squeezing(self, ctx: RolloutContext) -> bool:
         obs = ctx.hardware.robot_wrapper.get_observation()
@@ -648,3 +695,10 @@ class WeightSortStrategy(BaseStrategy):
 def _log_odds(p: float) -> float:
     """log(p / (1 - p)); carried in the z_score column so choose_bin and trials.csv keep working."""
     return float(np.log(max(p, 1e-9) / max(1 - p, 1e-9)))
+
+
+def _stage_from_action(action: dict[str, float]) -> str:
+    """The stage whose one-hot output is largest (``STAGE_NAMES`` entries of the action dict)."""
+    from lerobot.robots.so_follower.weight_sort_episode import STAGE_NAMES, STAGES
+
+    return STAGES[int(np.argmax([float(action[name]) for name in STAGE_NAMES]))]

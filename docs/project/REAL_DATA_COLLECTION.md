@@ -78,7 +78,7 @@ lerobot-find-cameras opencv                                       # 確認 front
 - 程式接手後**放開 leader**，不要跟著動；對齊時才再拿起來。
 - 夾爪的力道：程式秤重時維持你夾住時的夾爪指令，不會再夾更緊。
 
-**條數（建議，第一輪訓練後再調整）**：48 條 = 12 堆 × 4 層；重、輕各 24 條。放置區的狀態（空的或已經有 1 顆）跟著疊放順序自然變化。
+**條數**：第一輪先錄 **24 條 = 6 堆 × 4 層**（重、輕各 12 條，2026-12-08 因時間先這樣）；模型訓練不起來再補到 48 條（12 堆）。放置區的狀態（空的或已經有 1 顆）跟著疊放順序自然變化。
 
 **夾的方式**（跟模擬一致）
 - 夾爪側面靠近盒子，用夾爪**前端**夾盒身，大約夾進 2 cm，不要夾到盒蓋。
@@ -87,7 +87,7 @@ lerobot-find-cameras opencv                                       # 確認 front
 
 ## 4. 怎麼錄
 
-一個 session 錄全部 48 條，進**同一個資料集**；中途停了，下次加 `--resume=true` 接著錄。
+一個 session 錄完這一輪（24 條），進**同一個資料集**；中途停了、或之後要補錄，加 `--resume=true` 接著錄（一堆要錄滿 4 條，程式靠條數算第幾顆）。
 
 ```bash
 lerobot-record \
@@ -99,7 +99,7 @@ lerobot-record \
   --weight_sort.masses_g='[30,50]' --weight_sort.heavy_bin=right \
   --dataset.repo_id=<hf 帳號>/weight_sort_full --dataset.root=~/datasets/weight_sort_full \
   --dataset.single_task="Sort the object by weight" \
-  --dataset.num_episodes=48 --dataset.episode_time_s=90 --dataset.reset_time_s=20 \
+  --dataset.num_episodes=24 --dataset.episode_time_s=90 --dataset.reset_time_s=20 \
   --dataset.streaming_encoding=true --dataset.encoder_threads=2 \
   --dataset.push_to_hub=true --dataset.private=true --display_data=true
 ```
@@ -128,7 +128,7 @@ lerobot-record \
 ```bash
 python -c "
 import random
-for i in range(12):
+for i in range(6):
     s = ['L', 'L', 'H', 'H']; random.shuffle(s); print(f'stack {i}: top ->', ' '.join(s))
 " | tee ~/datasets/stack_order.txt
 ```
@@ -166,6 +166,7 @@ python scripts/hpi_weight_sort_dataset.py split --root ~/datasets/weight_sort_fu
   --output ~/datasets/weight_sort_split --repo_id <hf 帳號>/weight_sort_split --push
 
 # B1（整段版，只用實機）：state 10 維 = 6 個關節角度 + shoulder_lift、elbow_flex 速度（deg/s）+ weighed + is_heavy
+#   action 13 維 = 6 個關節目標 + 7 個階段（one-hot：pick、to_weigh、weigh_rest、weigh_up、weigh_top、weigh_down、place）
 #   旗標：最後一下往下結束前 0/0，之後 1/輕重
 python scripts/hpi_weight_sort_dataset.py flags --root ~/datasets/weight_sort_full \
   --output ~/datasets/weight_sort_full_flags --repo_id <hf 帳號>/weight_sort_full_flags --push
@@ -184,13 +185,17 @@ python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_ful
 python scripts/hpi_weight_sort_dataset.py flags --keep_strokes 1 --pre_stroke_hold_s 1.0 --root ~/datasets/weight_sort_full \
   --output ~/datasets/weight_sort_full_flags_1stroke --repo_id <hf 帳號>/weight_sort_full_flags_1stroke --push
 
-# 分類器改用「依夾爪高度切」的秤重段、只用第 1 下（部署時模型做的那一下也這樣切）
+# 分類器只用第 1 下。模型有輸出階段（部署時依模型的階段切往上、往下）：用預設的時間表切法
+python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_full \
+  --features fz_slef_up_s0 fz_slef_down_s0 fz_up_s0 fz_down_s0
+# 備用：部署時改用夾爪高度切（模型沒有階段輸出，或階段切不出來）
 python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_full \
   --segmentation height --features fz_slef_up_s0 fz_slef_down_s0 fz_up_s0 fz_down_s0
 ```
 
 - 先比較 `cv.json`：「3 下、依時間表切」（預設）和「1 下、依高度切」的正確率。1 下夠準，才值得訓練 1 下版的 B1。
 - **為什麼 state 有速度**：只秤 1 下時，手臂往上、往下會經過同樣的關節角度，模型只看一幀分不出方向；速度的正負號就是方向（E033 實機錄影：轉動時 96–97% 一致，停著時是 0）。
+- **為什麼 action 多 7 個階段**：模型自己輸出「現在在哪個階段」，部署時程式靠它知道秤重做到哪、哪幾幀是往上／往下（夾爪高度當安全檢查）。階段標籤由錄製時的段落和每一下的起訖幀算出來，`weighed` 變 1 的那一幀起就是 `place`。
 - **為什麼 `weighed` 在往下結束就變 1**：不然「剛到秤重姿勢、還沒秤」和「秤完回到底部」都是停在同一個姿勢、旗標都是 0，模型分不出下一步要往上還是去放。
 - 錄法不變（還是停 2.5 秒、秤 3 下），縮短和剪掉都在做資料集時處理；分類器用的力讀數不受影響。
 - 每條的 `weight_sort_episodes.jsonl` 同時存兩種切法（`strokes` / `strokes_height`）和每一下的起訖幀（`stroke_blocks`），所以同一份資料兩種都能算。

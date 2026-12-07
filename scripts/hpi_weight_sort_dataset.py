@@ -5,7 +5,9 @@ The recording comes from ``lerobot-record --weight_sort.pose_file=...`` (one "So
 weight" episode per box; ``weight_sort_episodes.jsonl`` in the dataset folder holds the segments
 and masses). Two outputs (docs/project/TODO_weight_sorting.md), with only the state, the action and
 the videos; split's observation.state is the six joint positions (as the sim data), flags' adds the
-shoulder_lift / elbow_flex velocities and the (weighed, is_heavy) flags (as the B1 rollout):
+shoulder_lift / elbow_flex velocities and the (weighed, is_heavy) flags (as the B1 rollout), and its
+action the one-hot stage (pick, to_weigh, weigh_rest / up / top / down, place) after the six joint
+targets; train it with --policy.relative_exclude_joints='["gripper", "stage"]':
 
     # method A: pick / place episodes (move to the weigh pose and weighing dropped)
     python scripts/hpi_weight_sort_dataset.py split --root ~/datasets/weight_sort_full \\

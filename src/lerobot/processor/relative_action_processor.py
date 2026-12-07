@@ -41,6 +41,15 @@ __all__ = [
 ]
 
 
+def _trimmed_mask(mask: Sequence[bool], actions: Tensor) -> Tensor:
+    """The mask without its trailing excluded dims (they change nothing), so an action longer
+    than the state works when the extra dims are excluded (e.g. weight-sort stage outputs)."""
+    keep = len(mask)
+    while keep > 0 and not mask[keep - 1]:
+        keep -= 1
+    return torch.tensor(list(mask[:keep]), dtype=actions.dtype, device=actions.device)
+
+
 def to_relative_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) -> Tensor:
     """Convert absolute actions to relative: relative = action - state (for masked dims).
 
@@ -50,7 +59,7 @@ def to_relative_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
             observation (collapsed to the current frame). Broadcast across time dimension.
         mask: Which dims to convert. Can be shorter than action_dim.
     """
-    mask_t = torch.tensor(mask, dtype=actions.dtype, device=actions.device)
+    mask_t = _trimmed_mask(mask, actions)
     dims = mask_t.shape[0]
     # Align state to the same device/dtype as actions. _last_state is cached before
     # DeviceProcessorStep moves the transition, so it can be on CPU while actions are on CUDA.
@@ -79,7 +88,7 @@ def to_absolute_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
             observation (collapsed to the current frame). Broadcast across time dimension.
         mask: Which dims to convert. Can be shorter than action_dim.
     """
-    mask_t = torch.tensor(mask, dtype=actions.dtype, device=actions.device)
+    mask_t = _trimmed_mask(mask, actions)
     dims = mask_t.shape[0]
     # Align state to the same device/dtype as actions. _last_state is cached before
     # DeviceProcessorStep moves the transition, so it can be on CPU while actions are on CUDA.

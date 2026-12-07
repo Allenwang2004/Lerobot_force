@@ -6,7 +6,8 @@ Two outputs, used by the two training methods (docs/project/TODO_weight_sorting.
          weigh pose and the weighing strokes are left out (method A, sim and real).
   flags  The full episodes with joint velocities, ``weighed`` and ``is_heavy`` appended to the
          positions in ``observation.state``: (0, 0) until the last down move of the weighing
-         ends, then (1, is_heavy) (method B1, real only; see ``flag_outputs``).
+         ends, then (1, is_heavy); and the one-hot stage (``STAGES``) appended to the action
+         (method B1, real only; see ``flag_outputs``).
 
 Frame ranges come from the ``segments`` of each episode (sim: ``generation.json``; real:
 ``weight_sort_episodes.jsonl``, see ``weight_sort_episode.py``). LeRobot has no frame-slicing
@@ -28,7 +29,7 @@ import numpy as np
 from lerobot.datasets import LeRobotDataset
 from lerobot.utils.constants import DEFAULT_FEATURES
 
-from .weight_sort_episode import FLAG_NAMES
+from .weight_sort_episode import FLAG_NAMES, STAGE_NAMES, STAGES, stage_of_frame
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +41,9 @@ class OutputEpisode:
     """One episode of the derived dataset: frames [start, end) of ``source_episode``.
 
     ``flags`` maps a source frame index to the (weighed, is_heavy) values appended to the state;
-    None keeps the state as it is. Frames inside a ``drop`` range [start, end) are left out.
+    None keeps the state as it is. ``stage`` maps it to a stage name (``STAGES``) whose one-hot is
+    appended to the action; None keeps the action. Frames inside a ``drop`` range [start, end)
+    are left out.
     """
 
     source_episode: int
@@ -49,6 +52,7 @@ class OutputEpisode:
     task: str
     flags: Callable[[int], tuple[float, float]] | None = None
     drop: list[tuple[int, int]] = field(default_factory=list)
+    stage: Callable[[int], str] | None = None
 
 
 def episode_frames(dataset: LeRobotDataset, episode: int, key: str) -> Iterator[np.ndarray]:
@@ -121,7 +125,10 @@ def flag_outputs(
         def flags(frame: int, weighed_from: int = weighed_from, heavy: float = heavy) -> tuple[float, float]:
             return (1.0, heavy) if frame >= weighed_from else (0.0, 0.0)
 
-        out.append(OutputEpisode(i, 0, int(entry["length"]), task, flags, drop))
+        def stage(frame: int, entry: dict[str, Any] = entry, n_kept: int = n_kept) -> str:
+            return stage_of_frame(entry, frame, n_kept)
+
+        out.append(OutputEpisode(i, 0, int(entry["length"]), task, flags, drop, stage))
     return out
 
 
@@ -176,6 +183,16 @@ def write_derived_dataset(
             raise ValueError("observation.state already has the flags")
         state["names"] = names + list(FLAG_NAMES)
         state["shape"] = (len(state["names"]),)
+    with_stages = any(o.stage is not None for o in outputs)
+    if with_stages:
+        if not all(o.stage is not None for o in outputs):
+            raise ValueError("either every output episode has stages or none has")
+        action = features["action"]
+        names = list(action["names"])
+        if any(n in names for n in STAGE_NAMES):
+            raise ValueError("action already has the stages")
+        action["names"] = names + list(STAGE_NAMES)
+        action["shape"] = (len(action["names"]),)
     video_keys = list(src.meta.video_keys)
     other_keys = [k for k in features if k not in video_keys]
     dst = LeRobotDataset.create(
@@ -210,6 +227,10 @@ def write_derived_dataset(
                 frame["observation.state"] = np.concatenate(
                     [frame["observation.state"], np.asarray(part.flags(frame_index), dtype=np.float32)]
                 ).astype(np.float32)
+            if part.stage is not None:
+                one_hot = np.zeros(len(STAGES), dtype=np.float32)
+                one_hot[STAGES.index(part.stage(frame_index))] = 1.0
+                frame["action"] = np.concatenate([np.asarray(frame["action"], dtype=np.float32), one_hot])
             frame.update(dict(zip(video_keys, images, strict=True)))
             frame["task"] = part.task
             dst.add_frame(frame)

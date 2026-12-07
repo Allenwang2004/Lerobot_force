@@ -263,3 +263,97 @@ def test_end_pose_check_refuses_until_ready_or_rest():
     ctl.start_episode(last_box=True)
     ctl.step(_values(POSE, 3.0), _values(POSE), 0.0)
     assert ctl.end_blocker() is None  # only the place is checked
+
+
+def _stage_entry(n_strokes: int = 3):
+    cfg = WEIGH.__class__(
+        warmup_s=0.1, n_strokes=n_strokes, hold_s=0.1, stroke_duration_s=0.2, edge_s=0.0, fps=FPS
+    )
+    blocks = stroke_blocks(20, cfg)
+    weigh_end = blocks[-1][1] + 3
+    return {
+        "length": weigh_end + 10,
+        "segments": {
+            "pick": [0, 10],
+            "to_weigh": [10, 20],
+            "weigh": [20, weigh_end],
+            "place": [weigh_end, weigh_end + 10],
+        },
+        "is_heavy": False,
+        "stroke_blocks": blocks,
+        "weigh": {"hold_s": cfg.hold_s, "stroke_duration_s": cfg.stroke_duration_s, "fps": cfg.fps},
+    }
+
+
+def test_stage_labels_follow_the_schedule_and_the_flag():
+    from lerobot.robots.so_follower.weight_sort_episode import STAGES, stage_of_frame
+
+    entry = _stage_entry()
+    labels = [stage_of_frame(entry, f, n_strokes=1) for f in range(entry["length"])]
+    b0 = entry["stroke_blocks"][0]
+    # warm-up 3 + hold 3 rest, up 6, top 3, down 6, then place (the flag flips at the same frame)
+    assert labels[:10] == ["pick"] * 10 and labels[10:20] == ["to_weigh"] * 10
+    assert labels[20 : b0[0] + 3] == ["weigh_rest"] * (b0[0] + 3 - 20)
+    assert labels[b0[0] + 3 : b0[0] + 9] == ["weigh_up"] * 6
+    assert labels[b0[0] + 9 : b0[0] + 12] == ["weigh_top"] * 3
+    assert labels[b0[0] + 12 : b0[1]] == ["weigh_down"] * 6
+    assert set(labels[b0[1] :]) == {"place"}
+    (out,) = flag_outputs([entry], "task", keep_strokes=1)
+    assert [out.stage(f) for f in range(entry["length"])] == labels
+    assert all(out.flags(f)[0] == (labels[f] == "place") for f in range(entry["length"]))
+    # all three strokes: rest between strokes, place only after the third
+    every = [stage_of_frame(entry, f) for f in range(entry["length"])]
+    assert every.count("weigh_up") == 18 and every[entry["stroke_blocks"][1][0]] == "weigh_rest"
+    assert set(every) == set(STAGES)
+
+
+def test_stage_strokes_cut_where_the_stages_say():
+    from lerobot.robots.so_follower.weight_sort_episode import stage_strokes
+
+    stages = ["weigh_rest"] * 3 + ["weigh_up"] * 6 + ["weigh_top"] * 2 + ["weigh_down"] * 6 + ["place"] * 2
+    t = np.arange(len(stages)) / FPS
+    fz = np.array([{"weigh_up": 1.0, "weigh_down": -1.0}.get(s, 0.0) for s in stages])
+    rows = stage_strokes(stages, t, {"fz": fz, "fz_slef": fz}, edge_s=2 / FPS)
+    assert [(r["stroke"], r["direction"], r["n_frames"]) for r in rows] == [(0, "up", 4), (0, "down", 4)]
+    assert rows[0]["fz"] == 1.0 and rows[1]["fz"] == -1.0
+
+
+def _monitor_through_stroke(stage_for):
+    """Feed a grasp, the arrival and one stroke; stage_for(phase) is the policy's stage or None."""
+    pose = np.array([0.0, 10.0, 60.0, -40.0, 90.0, 30.0])
+    monitor = PolicyWeighMonitor(pose, FPS, grasp_hold_s=0.2, lift_min_m=0.05, use_stages=True)
+    t = 0.0
+    for z in np.linspace(0.05, 0.15, 30):
+        t += 1 / FPS
+        monitor.update(t, pose + [30.0, 0, 0, 0, 0, 0], 20.0, z, {})
+    z, phase = _stroke_profile(FPS)
+    stage_names = {"hold": "weigh_rest", "up": "weigh_up", "down": "weigh_down"}
+    seen_down = False
+    for zi, ph in zip(z, phase, strict=True):
+        seen_down |= ph == "down"
+        stage = stage_for("place" if seen_down and ph == "hold" else stage_names[ph])
+        t += 1 / FPS
+        monitor.update(t, pose, 20.0, zi, {f: 1.0 if ph == "up" else 0.0 for f in FEATURES}, stage)
+        if monitor.phase == "done":
+            break
+    for _ in range(60):  # the stages never say place: the height check ends it after stage_wait_s
+        if monitor.phase == "done":
+            break
+        t += 1 / FPS
+        monitor.update(t, pose, 20.0, z[-1], {f: 0.0 for f in FEATURES}, stage_for("weigh_down"))
+    return monitor
+
+
+def test_policy_weigh_monitor_uses_the_stages_and_checks_the_height():
+    monitor = _monitor_through_stroke(lambda s: s)
+    assert monitor.phase == "done" and monitor.done_by == "stages+height"
+    rows = monitor.strokes(WEIGH.__class__(stroke_duration_s=1.5, edge_s=0.25, fps=FPS))
+    assert monitor.cut_by == "stages" and [r["direction"] for r in rows] == ["up", "down"]
+    assert rows[0]["fz"] == 1.0
+
+    stuck = _monitor_through_stroke(lambda s: "weigh_down" if s == "place" else s)
+    assert stuck.phase == "done" and stuck.done_by.startswith("height")
+
+    no_stages = _monitor_through_stroke(lambda s: "weigh_rest")  # stages never show the stroke
+    no_stages.strokes(WEIGH.__class__(stroke_duration_s=1.5, edge_s=0.25, fps=FPS))
+    assert no_stages.cut_by == "height"

@@ -473,3 +473,17 @@ def test_bare_loop_holds_the_anchor_across_a_chunk():
         relative_step(create_transition(observation={OBS_STATE: anchor + tick}))
         action = absolute_step(create_transition(action=select_action()))[TransitionKey.ACTION]
         torch.testing.assert_close(action, anchor + offset)
+
+
+def test_relative_actions_longer_than_state_with_excluded_tail():
+    """Extra absolute action dims after the joints (e.g. weight-sort stage outputs) may exceed the
+    state length when they are excluded from the conversion."""
+    from lerobot.processor.relative_action_processor import to_absolute_actions, to_relative_actions
+
+    actions = torch.randn(2, 16, 13)
+    state = torch.randn(2, 10)
+    mask = [True] * 5 + [False] * 8
+    relative = to_relative_actions(actions, state, mask)
+    assert torch.allclose(relative[..., :5], actions[..., :5] - state[:, None, :5])
+    assert torch.allclose(relative[..., 5:], actions[..., 5:])
+    assert torch.allclose(to_absolute_actions(relative, state, mask), actions, atol=1e-6)

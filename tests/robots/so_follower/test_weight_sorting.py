@@ -788,3 +788,27 @@ def test_policy_weighing_needs_full_format_and_classifier():
         WeightSortStrategyConfig(weigh_session_dir="x", weigh_by="policy", classifier_path="m.json").validate()
     with pytest.raises(ValueError, match="classifier_path"):
         WeightSortStrategyConfig(weigh_session_dir="x", weigh_by="policy", episode_format="full").validate()
+
+
+def test_stage_outputs_are_labelled_and_read():
+    """A B1 checkpoint with 6 + 7 action dims: the extra dims get the stage names (the follower
+    ignores them), and the strategy reads the stage with the largest output."""
+    from types import SimpleNamespace
+
+    import lerobot.rollout.strategies.weight_sort as ws
+    from lerobot.robots.so_follower.weight_sort_episode import STAGE_NAMES
+
+    keys = list(NAMES)
+    policy = SimpleNamespace(output_features={"action": SimpleNamespace(shape=(13,))},
+                             action_feature_names=NAMES + list(STAGE_NAMES))
+    ctx = SimpleNamespace(runtime=SimpleNamespace(cfg=SimpleNamespace(policy=policy)),
+                          data=SimpleNamespace(ordered_action_keys=keys))
+    assert ws.WeightSortStrategy._attach_stage_outputs(ctx) is True
+    assert keys == NAMES + list(STAGE_NAMES)
+    action = {name: 0.1 for name in STAGE_NAMES} | {"stage/weigh_down": 0.8}
+    assert ws._stage_from_action(action) == "weigh_down"
+
+    plain = SimpleNamespace(runtime=SimpleNamespace(cfg=SimpleNamespace(
+        policy=SimpleNamespace(output_features={"action": SimpleNamespace(shape=(6,))}))),
+        data=SimpleNamespace(ordered_action_keys=list(NAMES)))
+    assert ws.WeightSortStrategy._attach_stage_outputs(plain) is False
