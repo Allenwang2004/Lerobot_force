@@ -78,7 +78,7 @@ lerobot-find-cameras opencv                                       # 確認 front
 - 程式接手後**放開 leader**，不要跟著動；對齊時才再拿起來。
 - 夾爪的力道：程式秤重時維持你夾住時的夾爪指令，不會再夾更緊。
 
-**條數**：第一輪先錄 **24 條 = 6 堆 × 4 層**（重、輕各 12 條，2026-12-08 因時間先這樣）；模型訓練不起來再補到 48 條（12 堆）。放置區的狀態（空的或已經有 1 顆）跟著疊放順序自然變化。
+**條數**：**80 條 = 20 次完整（20 堆 × 4 層）**，重、輕各 40 條（2026-12-08 決定）。一條 episode 是一顆盒子，一次完整是一整堆 4 顆分完。放置區的狀態（空的或已經有 1 顆）跟著疊放順序自然變化。
 
 **夾的方式**（跟模擬一致）
 - 夾爪側面靠近盒子，用夾爪**前端**夾盒身，大約夾進 2 cm，不要夾到盒蓋。
@@ -87,7 +87,7 @@ lerobot-find-cameras opencv                                       # 確認 front
 
 ## 4. 怎麼錄
 
-一個 session 錄完這一輪（24 條），進**同一個資料集**；中途停了、或之後要補錄，加 `--resume=true` 接著錄（一堆要錄滿 4 條，程式靠條數算第幾顆）。
+一個 session 錄完這一輪（80 條），進**同一個資料集**；中途停了、或之後要補錄，加 `--resume=true` 接著錄（一堆要錄滿 4 條，程式靠條數算第幾顆）。
 
 ```bash
 lerobot-record \
@@ -99,7 +99,7 @@ lerobot-record \
   --weight_sort.masses_g='[30,50]' --weight_sort.heavy_bin=right \
   --dataset.repo_id=<hf 帳號>/weight_sort_full --dataset.root=~/datasets/weight_sort_full \
   --dataset.single_task="Sort the object by weight" \
-  --dataset.num_episodes=24 --dataset.episode_time_s=90 --dataset.reset_time_s=20 \
+  --dataset.num_episodes=80 --dataset.episode_time_s=90 --dataset.reset_time_s=20 \
   --dataset.streaming_encoding=true --dataset.encoder_threads=2 \
   --dataset.push_to_hub=true --dataset.private=true --display_data=true
 ```
@@ -128,7 +128,7 @@ lerobot-record \
 ```bash
 python -c "
 import random
-for i in range(6):
+for i in range(20):
     s = ['L', 'L', 'H', 'H']; random.shuffle(s); print(f'stack {i}: top ->', ' '.join(s))
 " | tee ~/datasets/stack_order.txt
 ```

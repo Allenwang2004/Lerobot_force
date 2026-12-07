@@ -354,7 +354,7 @@ docker run --rm -it --gpus all --shm-size=16g \
 - A 的合併：`lerobot-aggregate-datasets --src_repo_ids="[coconut19/weight_sort_sim, <hf 帳號>/weight_sort_split]" --dst_repo_id=<hf 帳號>/weight_sort_mixed ...`（用法見 `sim/BREV.md` §8.1 第 4 步）。【未驗證】模擬和實機影片的編碼可能不同，合併時影片時間基準不同會失敗（模擬合併時遇過，`sim/BREV.md` §8.1 有處理方法）。
 - B1 的速度和兩個旗標放在 state 最後面，`state[:6]` 仍是關節角度。action 的 7 個階段放在 6 個關節目標後面，**訓練 B1 時要改成**
   `--policy.relative_exclude_joints='["gripper", "stage"]'`：階段維度維持原值，不減 state（action 比 state 長也可以，前提是多出來的都被排除）。
-- B1 第一輪只有 24 條實機資料（2026-12-08），量很少；訓練不起來就補錄到 48 條，或改用 ACT。
+- B1 用 80 條實機資料（20 次完整，2026-12-08）；訓練不起來就補錄，或改用 ACT。
 - 兩個方法的超參數（steps、batch size）用一樣的，比較才公平；要改先討論。
 
 ### 9.4 把模型帶回 Thor
