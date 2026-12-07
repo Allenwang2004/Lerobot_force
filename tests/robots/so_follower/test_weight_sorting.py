@@ -19,7 +19,8 @@ from lerobot.robots.so_follower.leader_alignment import (
     move_joints_linear,
     wait_for_leader_alignment,
 )
-from lerobot.rollout.strategies.weight_sort import GraspDetector, WeightSortStrategyConfig, choose_bin
+from lerobot.robots.so_follower.weight_sort_episode import GraspDetector
+from lerobot.rollout.strategies.weight_sort import WeightSortStrategyConfig, choose_bin
 
 POSE = {"shoulder_pan": 0.0, "shoulder_lift": -20.0, "elbow_flex": 30.0, "wrist_flex": 60.0,
         "wrist_roll": 0.0, "gripper": 30.0}
@@ -136,16 +137,20 @@ def test_wait_for_leader_alignment_can_abort():
 
 
 def test_grasp_detector_needs_squeeze_lift_and_time():
-    det = GraspDetector(min_current=10.0, hold_s=0.5, lift_min_m=0.03)
-    det.reset(tcp_z0=0.10)
-    assert not det.update(0.0, 20.0, 0.11)  # squeezing but not lifted
-    assert not det.update(0.1, 20.0, 0.14)  # lifted, timer starts
-    assert not det.update(0.4, 20.0, 0.14)
-    assert not det.update(0.5, 5.0, 0.14)  # squeeze lost: timer restarts
-    assert not det.update(0.6, 20.0, 0.14)
-    assert det.update(1.1, 20.0, 0.14)
+    det = GraspDetector(min_current=10.0, hold_s=0.5, lift_min_m=0.08)
+    det.reset()
+    assert not det.update(0.0, 5.0, 0.30)  # not squeezing: the height before the grasp does not count
+    assert not det.update(0.1, 20.0, 0.10)  # squeeze starts at 0.10 m: lift measured from here
+    assert not det.update(0.2, 20.0, 0.17)  # 7 cm: not yet
+    assert not det.update(0.3, 20.0, 0.18)  # 8 cm: timer starts
+    assert not det.update(0.6, 20.0, 0.18)
+    assert not det.update(0.7, 5.0, 0.18)  # squeeze lost: new grasp reference next time
+    assert not det.update(0.8, 20.0, 0.18)  # new reference 0.18 m
+    assert not det.update(1.5, 20.0, 0.25)
+    assert not det.update(1.6, 20.0, 0.26)  # 8 cm above the new reference: timer starts
+    assert det.update(2.1, 20.0, 0.26)
     with pytest.raises(RuntimeError):
-        GraspDetector(10.0, 0.5, 0.03).update(0.0, 20.0, 0.2)
+        GraspDetector(10.0, 0.5, 0.08).update(0.0, 20.0, 0.2)
 
 
 def test_choose_bin():
@@ -303,7 +308,9 @@ def test_weight_sort_trial_switches_policy_and_program(monkeypatch, tmp_path):
     strategy._empty_means, strategy._empty_ref_trial = None, -1
     strategy._out = tmp_path
     readings = iter([{"fz_slef_up": 0.0}, {"fz_slef_up": 5.0}])  # empty, then the held object
-    monkeypatch.setattr(strategy, "_weigh_once", lambda: next(readings))
+    monkeypatch.setattr(
+        strategy, "_weigh_once", lambda keep_grip=False: SimpleNamespace(means=next(readings), strokes=[])
+    )
     homes = []
     monkeypatch.setattr(strategy, "return_to_initial_position", lambda hw: homes.append(1) or True)
 
@@ -458,7 +465,9 @@ def test_weight_sort_trial_without_policy(monkeypatch, tmp_path):
     strategy._empty_means, strategy._empty_ref_trial = None, -1
     strategy._out = tmp_path
     readings = iter([{"fz_slef_up": 0.0}, {"fz_slef_up": 1.0}])  # empty, then a light object
-    monkeypatch.setattr(strategy, "_weigh_once", lambda: next(readings))
+    monkeypatch.setattr(
+        strategy, "_weigh_once", lambda keep_grip=False: SimpleNamespace(means=next(readings), strokes=[])
+    )
     monkeypatch.setattr(strategy, "return_to_initial_position", lambda hw: True)
 
     ctx = SimpleNamespace(runtime=SimpleNamespace(shutdown_event=Event()),
@@ -502,7 +511,9 @@ def test_weight_sort_two_references_weighs_once_and_never_unsure(monkeypatch, tm
     strategy._out = tmp_path
     # empty, then exactly the light mean; a second weighing would exhaust the iterator
     readings = iter([{"fz_slef_up": 0.0}, {"fz_slef_up": 1.0}])
-    monkeypatch.setattr(strategy, "_weigh_once", lambda: next(readings))
+    monkeypatch.setattr(
+        strategy, "_weigh_once", lambda keep_grip=False: SimpleNamespace(means=next(readings), strokes=[])
+    )
     monkeypatch.setattr(strategy, "return_to_initial_position", lambda hw: True)
 
     ctx = SimpleNamespace(runtime=SimpleNamespace(shutdown_event=Event()),
@@ -547,7 +558,9 @@ def test_weight_sort_stack_replays_one_pick_clip_per_level_then_stops(monkeypatc
     strategy._empty_means, strategy._empty_ref_trial = None, -1
     strategy._out = tmp_path
     readings = iter([{"fz_slef_up": v} for v in (0.0, 1.0, 2.0, 1.0)])  # empty, light, heavy, light
-    monkeypatch.setattr(strategy, "_weigh_once", lambda: next(readings))
+    monkeypatch.setattr(
+        strategy, "_weigh_once", lambda keep_grip=False: SimpleNamespace(means=next(readings), strokes=[])
+    )
     monkeypatch.setattr(strategy, "return_to_initial_position", lambda hw: True)
     played = []
     original_play = strategy._play
@@ -605,3 +618,70 @@ def test_load_replay_clip_expands_home_and_rejects_missing_root(tmp_path, monkey
 
     with pytest.raises(FileNotFoundError, match="replay_root"):
         load_replay_clip("local/replay_home", "~/datasets/does_not_exist", 0)
+
+
+def test_weight_sort_full_format_sets_state_flags(monkeypatch, tmp_path):
+    """Full format: one instruction for pick and place; the policy sees (weighed, is_heavy)."""
+    from threading import Event
+    from types import SimpleNamespace
+
+    import lerobot.rollout.strategies.weight_sort as ws
+    from lerobot.robots.so_follower.dynamics.offline_recompute import build_pinocchio_context
+    from lerobot.robots.so_follower.dynamics.weigh_routine import WeighReference, WeighRoutineConfig
+    from lerobot.robots.so_follower.weight_sort_episode import WeighFlagsObservationStep
+
+    robot = _ArmWithGripperCurrent(_pos({**POSE, "gripper": 60.0}))
+    engine = _FakeEngine()
+    flags = WeighFlagsObservationStep()
+    seen = []
+
+    def fake_policy_step(obs_processed, obs_raw, ctx, interpolator, timer=None):
+        seen.append((engine.task, flags.weighed, flags.is_heavy))
+        if not flags.weighed:  # picking
+            robot.send_action({"gripper.pos": 20.0, "shoulder_lift.pos": robot.q["shoulder_lift.pos"] - 1.0})
+        else:
+            robot.send_action({"gripper.pos": 60.0})
+
+    monkeypatch.setattr(ws, "send_next_action", fake_policy_step)
+    answers = iter(["", "50", "q"])
+    monkeypatch.setattr("builtins.input", lambda *a: next(answers))
+
+    cfg = ws.WeightSortStrategyConfig(weigh_session_dir="unused", output_dir=str(tmp_path), heavy_bin="right",
+                                      pick_timeout_s=10.0, place_duration_s=0.05, grasp_hold_s=0.0,
+                                      episode_format="full")
+    cfg.validate()
+    strategy = ws.WeightSortStrategy(cfg)
+    strategy._engine, strategy._interpolator = engine, _FakeInterpolator()
+    strategy._reference = WeighReference([3.1, 3.3, 3.2], WeighRoutineConfig(), "pose.json", "delta_fz_slef_up", "s")
+    strategy._pin_ctx = build_pinocchio_context("so101_follower")
+    strategy._grasp = ws.GraspDetector(cfg.holding_min_gripper_current, cfg.grasp_hold_s, cfg.lift_min_m)
+    strategy._empty_means, strategy._empty_ref_trial = None, -1
+    strategy._out = tmp_path
+    strategy._flags = flags
+    readings = iter([{"fz_slef_up": 0.0}, {"fz_slef_up": 5.0}])
+    monkeypatch.setattr(
+        strategy, "_weigh_once", lambda keep_grip=False: SimpleNamespace(means=next(readings), strokes=[])
+    )
+    monkeypatch.setattr(strategy, "return_to_initial_position", lambda hw: True)
+    ctx = SimpleNamespace(
+        runtime=SimpleNamespace(shutdown_event=Event(), cadence_report=None,
+                                cfg=SimpleNamespace(fps=1000, use_torch_compile=False)),
+        hardware=SimpleNamespace(robot_wrapper=robot),
+        processors=SimpleNamespace(robot_observation_processor=lambda obs: obs),
+    )
+    strategy.run(ctx)
+
+    tasks = [e for e in engine.log if e.startswith("set_task")]
+    assert tasks == [f"set_task:{cfg.full_task}", f"set_task:{cfg.full_task}"]
+    assert all(w == 0.0 for task, w, h in seen[:1])  # pick sees (0, 0)
+    assert seen[-1] == (cfg.full_task, 1.0, 1.0)  # place sees (1, heavy)
+    with open(tmp_path / "trials.csv", newline="") as f:
+        row = next(csv.DictReader(f))
+    assert row["bin"] == "right" and row["place_task"] == cfg.full_task
+
+
+def test_full_format_needs_policy_phases():
+    with pytest.raises(ValueError):
+        WeightSortStrategyConfig(weigh_session_dir="x", episode_format="full", place_source="replay").validate()
+    with pytest.raises(ValueError):
+        WeightSortStrategyConfig(weigh_session_dir="x", episode_format="middle").validate()

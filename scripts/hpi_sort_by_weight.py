@@ -7,7 +7,7 @@ Same flags as ``lerobot-rollout``; this script only registers ``--strategy.type=
     python scripts/hpi_sort_by_weight.py \\
       --strategy.type=weight_sort \\
       --strategy.weigh_session_dir=outputs/weigh_routine/<session with empty + baseline runs> \\
-      --strategy.heavy_bin=left \\
+      --strategy.heavy_bin=right \\
       --policy.path=<checkpoint> --policy.base_model_path=nvidia/GR00T-N1.7-3B --policy.n_action_steps=8 \\
       --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=orange_robot \\
       --robot.cameras="<same as the recorded demonstrations>" \\

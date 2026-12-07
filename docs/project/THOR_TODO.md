@@ -210,7 +210,10 @@ python scripts/hpi_weigh_routine.py measure ... --session $S --label m80      --
 
 ## 8. 錄 GR00T 示範資料（A 階段通過後）
 
-詳細設計見 `TODO_weight_sorting.md` B 階段。
+**2026-12-08 起改用整段錄製：一顆盒子一條 episode（遙控夾取 → 程式秤重 → 遙控放置），步驟見 `REAL_DATA_COLLECTION.md` §3–§6。**
+錄完再切成分段版（方法 A）和加了輕重欄位的整段版（方法 B1）。下面 §8.1–§8.2 是舊的分段錄法，留著參考，不再使用。
+
+詳細設計見 `TODO_weight_sorting.md` B 階段、C 節。
 
 ### 8.1 錄什麼（2026-12-01 決定）
 
@@ -338,6 +341,20 @@ docker run --rm -it --gpus all --shm-size=16g \
 - [ ] 記下 image tag（= commit）、`$RUN`、Brev 機型，寫進 journal
 - [ ] 顯存不夠（OOM）的話：先降 `--batch_size`，**改了要記下來**（這是超參數）
 
+### 9.3.1 兩種方法的訓練資料（2026-12-08）
+
+訓練指令和上面一樣，只換 `--dataset.repo_id`（和 `--job_name`、`RUN` 的名字）：
+
+| 方法 | 資料集 | 內容 |
+|---|---|---|
+| A（分段，三個指令） | 模擬 `coconut19/weight_sort_sim` + 實機 `<hf 帳號>/weight_sort_split`，合併成一個 | state 6 維 |
+| B1（整段，一個指令 + 輕重欄位） | 只用實機 `<hf 帳號>/weight_sort_full_flags` | state 8 維：6 個關節角度 + `weighed`、`is_heavy` |
+
+- 實機資料要先用 `REAL_DATA_COLLECTION.md` §6 的腳本轉換：錄下來的 `observation.state` 是 124 維、關節角度不在最前面，N1.7 的相對動作會拿 state 的前 6 維當關節角度，直接拿來訓練會算錯。
+- A 的合併：`lerobot-aggregate-datasets --src_repo_ids="[coconut19/weight_sort_sim, <hf 帳號>/weight_sort_split]" --dst_repo_id=<hf 帳號>/weight_sort_mixed ...`（用法見 `sim/BREV.md` §8.1 第 4 步）。【未驗證】模擬和實機影片的編碼可能不同，合併時影片時間基準不同會失敗（模擬合併時遇過，`sim/BREV.md` §8.1 有處理方法）。
+- B1 的兩個欄位放在 state 最後面，`state[:6]` 仍是關節角度，相對動作不受影響；`action` 仍是 6 維。不用改訓練程式。
+- 兩個方法的超參數（steps、batch size）用一樣的，比較才公平；要改先討論。
+
 ### 9.4 把模型帶回 Thor
 兩種方式擇一：
 - 上傳到 Hugging Face 私人模型 repo（和資料集一樣的流程）：
@@ -372,7 +389,7 @@ lerobot-rollout \
 ### 10.1 重量分類（夾起 → 秤重 → 放左／右）
 
 用 `scripts/hpi_sort_by_weight.py`：參數和 `lerobot-rollout` 一樣，另外加 `--strategy.type=weight_sort`。每一輪：
-1. 模型用「Pick up the object」夾取；夾爪電流 > 10 持續 0.5 秒、而且夾爪比起點高 3 cm 以上，就判定夾起來了（30 秒內沒成功算失敗）
+1. 模型用「Pick up the object」夾取；夾爪電流 > 10 持續 0.5 秒、而且夾爪比開始夾住時高 8 cm 以上（和整段錄製的切換點一樣），就判定夾起來了（30 秒內沒成功算失敗）
 2. 暫停模型、清掉它還沒執行的動作；程式把手臂移到秤重姿勢、做和 E033 一樣的秤重動作，和 baseline 比較
 3. 換成「Place the object in the left/right bin」，模型從秤重姿勢放置 15 秒
 4. 回起始姿勢，等下一個物品
@@ -383,7 +400,7 @@ lerobot-rollout \
 python scripts/hpi_sort_by_weight.py \
   --strategy.type=weight_sort \
   --strategy.weigh_session_dir=outputs/weigh_routine/<今天的 session> \
-  --strategy.heavy_bin=left \
+  --strategy.heavy_bin=right \
   --policy.path=<checkpoint 資料夾或 HF repo> \
   --policy.base_model_path=nvidia/GR00T-N1.7-3B --policy.n_action_steps=8 \
   --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=orange_robot \
@@ -395,8 +412,32 @@ python scripts/hpi_sort_by_weight.py \
 - [ ] 每一輪終端機會問物品；輸入真實重量（例如 `200`）方便事後算正確率，直接 Enter 也可以，`q` 結束
 - [ ] 結果：`outputs/weight_sort/<時間>/trials.csv`（每輪：夾取成功與否、秒數、判斷、z 分數、放到哪邊）和 `config.json`（所有參數、checkpoint、baseline、commit）
 - [ ] `--strategy.heavy_bin` 要和你錄示範時的約定一致（示範裡左右只是指令，不知道輕重；這裡決定「重的放哪邊」）
-- [ ] 可調的參數（第一次實測後再決定）：`--strategy.lift_min_m`（預設 0.03）、`--strategy.grasp_hold_s`（0.5）、`--strategy.pick_timeout_s`（30）、`--strategy.place_duration_s`（15）、`--strategy.max_weigh_attempts`（UNSURE 時再秤，預設 2 次，之後依正負號決定）
+- [ ] 可調的參數（第一次實測後再決定）：`--strategy.lift_min_m`（預設 0.08，從夾住那一刻的高度算）、`--strategy.grasp_hold_s`（0.5）、`--strategy.pick_timeout_s`（30）、`--strategy.place_duration_s`（15）、`--strategy.max_weigh_attempts`（UNSURE 時再秤，預設 2 次，之後依正負號決定）
 - [ ] **【未驗證】** 整個流程只用假的模型和手臂測過；第一次上機先用第 9 步的試訓練 checkpoint，手放在急停（Ctrl+C）附近
+
+### 10.1.1 B1（整段）和分類器
+
+同一個 `scripts/hpi_sort_by_weight.py`，加：
+
+```bash
+  --strategy.episode_format=full --task="Sort the object by weight" \
+  --strategy.heavy_bin=right \
+  --strategy.classifier_path=outputs/weight_classifier/<時間>/model.json   # 不給就用秤重 session 的門檻
+```
+
+- `episode_format=full`：夾取和放置都用「Sort the object by weight」；程式在 state 後面接 `weighed`、`is_heavy`：夾取時 (0, 0)，分類完 (1, 輕重)，下一個物品歸零。要用 `--variant=V0`（預設）。
+- `--strategy.classifier_path` 兩種方法都能用；trials.csv 的 `z_score` 欄位這時是 log-odds，`delta` 是「重」的機率。
+- `--strategy.heavy_bin` 要和錄資料時一樣（整段錄製預設 `right`）。
+- `--strategy.keep_grip_while_weighing=true`（預設）：秤重時夾爪維持模型夾住時的指令，跟整段錄製一樣；E033 的做法是夾到 `gripper_close_pos`，設 false 可以恢復。
+- 判斷「夾起來了」：夾爪電流 > 10 持續 0.5 秒、夾爪比開始夾住時高 8 cm 以上（`--strategy.lift_min_m=0.08`），和錄資料時一樣。
+- 【未驗證】只用假的模型和手臂測過（`tests/robots/so_follower/test_weight_sorting.py`）。
+
+### 10.1.2 比較 A 和 B1
+
+- 同一組擺設、同樣的盒子，兩個模型各跑一樣多次（建議各 24 次：12 輕、12 重，順序用同一張隨機表）。
+- 每次在提示輸入真實重量（`30` 或 `50`），trials.csv 才能算分類正確率。
+- 記：夾取成功（trials.csv 的 `pick_ok`）、分類正確（`bin` 對照真實重量）、放置成功（自己看，記在備註）。
+- 兩個方法用同一個分類方式（同一個 `classifier_path` 或同一個秤重 session），差別才只在模型。
 
 ### 10.2 備案：模型來不及訓練時
 
@@ -411,14 +452,14 @@ python scripts/hpi_sort_by_weight.py \
 **選要重播哪一條**：照 §8 的順序錄，episode 編號是夾取 0–49、放左 50–74、放右 75–99（中間有刪掉或重錄就不是，先在 Hugging Face 頁面或 `meta/episodes` 確認）。程式會檢查那一條的指令文字，選錯（例如把放左的編號給夾取）會直接報錯。
 - 夾取：A 只有在物品放在**和那一條示範一樣的位置**才夾得到。錄夾取 session 時，前 3 條把物品放在桌上用膠帶標記的位置（仍在 20 × 20 cm 範圍內），A 就從這 3 條裡挑最乾淨的一條；之後部署時物品也放在膠帶上。
 - 放置：左右各挑一條動作乾淨、放得準的。放置的起點本來就固定（秤重姿勢），箱子位置也固定，所以重播應該和模型差不多；但箱子裡已經有東西時，重播不會避開，要實測。
-- 重播的夾取判定：重播結束時夾爪電流 > 10、而且比開始時高 `lift_min_m`（3 cm）以上才算成功；不會像模型那樣中途提早結束。
+- 重播的夾取判定：重播結束時夾爪電流 > 10、而且比開始時高 `lift_min_m`（預設 8 cm）以上才算成功；不會像模型那樣中途提早結束。E033 錄的夾取片段如果抬不到 8 cm，重播時要加 `--strategy.lift_min_m=0.03`。
 
 **A：完全不用模型**
 ```bash
 python scripts/hpi_sort_by_weight_scripted.py \
   --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=orange_robot \
   --strategy.weigh_session_dir=outputs/weigh_routine/<今天的 session> \
-  --strategy.heavy_bin=left \
+  --strategy.heavy_bin=right \
   --strategy.replay_repo_id=<hf 帳號>/weight_sort --strategy.replay_root=~/datasets/weight_sort \
   --strategy.pick_episode=<0–2 之一> --strategy.place_left_episode=<50–74 之一> --strategy.place_right_episode=<75–99 之一>
 ```
@@ -446,7 +487,7 @@ docker run --rm -it --gpus all --shm-size=16g -e HF_TOKEN \
 ```bash
 python scripts/hpi_sort_by_weight.py \
   --strategy.type=weight_sort \
-  --strategy.weigh_session_dir=outputs/weigh_routine/<今天的 session> --strategy.heavy_bin=left \
+  --strategy.weigh_session_dir=outputs/weigh_routine/<今天的 session> --strategy.heavy_bin=right \
   --strategy.pick_source=policy --strategy.place_source=replay \
   --strategy.replay_repo_id=<hf 帳號>/weight_sort --strategy.replay_root=~/datasets/weight_sort \
   --strategy.place_left_episode=<50–74 之一> --strategy.place_right_episode=<75–99 之一> \

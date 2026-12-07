@@ -4,7 +4,7 @@ One trial (docs/project/TODO_weight_sorting.md, docs/project/THOR_TODO.md sectio
 
 1. Policy, instruction ``pick_task``. Ends when the gripper squeezes something
    (``gripper.current_raw`` above a threshold) for ``grasp_hold_s`` and the TCP has risen
-   ``lift_min_m`` above where the trial started; fails after ``pick_timeout_s``.
+   ``lift_min_m`` above its height when the squeeze started; fails after ``pick_timeout_s``.
 2. Program: inference is paused and the policy's queued actions are dropped; the arm moves to
    the weighing pose and runs the weighing motion of ``scripts/hpi_weigh_routine.py``; the
    reading is compared with the baseline item of a weighing session (HEAVIER / LIGHTER).
@@ -18,7 +18,8 @@ because the reading drifts between sessions (E032).
 Fallbacks (THOR_TODO.md section 10.2): ``pick_source`` and ``place_source`` can each be
 ``"replay"`` instead of ``"policy"``; that phase then replays one episode of the recorded dataset
 (``trajectory_replay.py``). A replayed pick succeeds when, at the end of the clip, the gripper
-squeezes and the TCP is ``lift_min_m`` above where it started.
+squeezes and the TCP is ``lift_min_m`` above where the clip started (pass a smaller
+``--strategy.lift_min_m`` if the recorded clips lift less).
 
 Run through ``scripts/hpi_sort_by_weight.py`` (``lerobot-rollout`` with a policy for at least one
 phase), or ``scripts/hpi_sort_by_weight_scripted.py`` when both phases are replayed (no policy).
@@ -39,6 +40,7 @@ from typing import Any
 
 import numpy as np
 
+from lerobot.robots.so_follower.weight_sort_episode import GraspDetector
 from lerobot.utils.cycle_timer import CycleTimer
 
 from ..configs import RolloutStrategyConfig
@@ -69,12 +71,24 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
     holding_min_gripper_current: float = 10.0  # E032: idle 0-5, squeezing 18-28
     empty_reference_every: int = 10
 
+    # "split": three instructions (pick / place left / place right), method A.
+    # "full": one instruction ``full_task`` for pick and place, with (weighed, is_heavy) appended to
+    # observation.state for the policy (method B1; trained on hpi_weight_sort_dataset.py flags).
+    episode_format: str = "split"
+    full_task: str = "Sort the object by weight"
+    # Light/heavy classifier (scripts/hpi_train_weight_classifier.py model.json). Empty = the
+    # midpoint / baseline threshold of the weighing session.
+    classifier_path: str = ""
+    # Weigh with the gripper target the policy left (as in the full-episode recordings, where the
+    # operator's grip is kept); False closes it to gripper_close_pos as in E033.
+    keep_grip_while_weighing: bool = True
+
     pick_task: str = "Pick up the object"
     place_left_task: str = "Place the object in the left bin"
     place_right_task: str = "Place the object in the right bin"
     pick_timeout_s: float = 30.0
     grasp_hold_s: float = 0.5
-    lift_min_m: float = 0.03
+    lift_min_m: float = 0.08  # same as the recorded demos: 8 cm above the TCP height at the grasp
     place_duration_s: float = 15.0
 
     # "policy" or "replay" (one recorded episode; for replay the object must sit where it was then)
@@ -133,41 +147,16 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
                 raise ValueError("Set either --strategy.pick_episode or --strategy.pick_episodes, not both")
             if any(e < 0 for e in self.pick_episodes):
                 raise ValueError(f"--strategy.pick_episodes must be episode indices >= 0, got {self.pick_episodes}")
+        if self.episode_format not in ("split", "full"):
+            raise ValueError("--strategy.episode_format must be split or full")
+        if self.episode_format == "full" and (self.pick_source, self.place_source) != ("policy", "policy"):
+            raise ValueError("--strategy.episode_format=full needs the policy for pick and place")
         episodes = self.replay_episodes()
         if episodes and not self.replay_repo_id:
             raise ValueError("--strategy.replay_repo_id is required when a phase is replayed")
         unset = [f"--strategy.{name}_episode" for name, index in episodes.items() if index < 0]
         if unset:
             raise ValueError(f"Set {', '.join(unset)} (episode indices of the replay dataset)")
-
-
-class GraspDetector:
-    """Decides that the policy has picked the object up.
-
-    Grasped = the gripper squeezes (current above ``min_current``) continuously for ``hold_s``
-    seconds while the TCP is at least ``lift_min_m`` above its height at :meth:`reset`.
-    """
-
-    def __init__(self, min_current: float, hold_s: float, lift_min_m: float):
-        self.min_current = min_current
-        self.hold_s = hold_s
-        self.lift_min_m = lift_min_m
-        self._z0: float | None = None
-        self._since: float | None = None
-
-    def reset(self, tcp_z0: float) -> None:
-        self._z0 = tcp_z0
-        self._since = None
-
-    def update(self, t: float, gripper_current: float, tcp_z: float) -> bool:
-        """Feed one sample (time s, raw gripper current, TCP height m); True once grasped."""
-        if self._z0 is None:
-            raise RuntimeError("GraspDetector.reset() must be called first")
-        if gripper_current <= self.min_current or tcp_z - self._z0 < self.lift_min_m:
-            self._since = None
-            return False
-        self._since = t if self._since is None else self._since
-        return t - self._since >= self.hold_s
 
 
 def choose_bin(verdict: str, z_score: float, heavy_bin: str) -> tuple[str, str]:
@@ -194,6 +183,8 @@ class WeightSortStrategy(BaseStrategy):
     """Pick (policy) -> weigh (program) -> place left/right (policy), one object per trial."""
 
     config: WeightSortStrategyConfig
+    _classifier: Any = None  # WeightClassifier when --strategy.classifier_path is set
+    _flags: Any = None  # WeighFlagsObservationStep in the full-episode format
 
     TRIAL_FIELDS = [
         "trial", "wall_time", "label", "true_mass_g", "pick_ok", "pick_s", "weigh_attempts",
@@ -233,6 +224,20 @@ class WeightSortStrategy(BaseStrategy):
         self._routine = WeighRoutine(robot, pipeline, self._pin_ctx, self._reference.routine)
         self._grasp = GraspDetector(cfg.holding_min_gripper_current, cfg.grasp_hold_s, cfg.lift_min_m)
         self._clips = self._load_clips()
+        self._classifier = None
+        if cfg.classifier_path:
+            from lerobot.robots.so_follower.weight_classifier import WeightClassifier
+
+            self._classifier = WeightClassifier.load(cfg.classifier_path)
+        self._flags = None
+        if cfg.episode_format == "full":
+            from lerobot.robots.so_follower.weight_sort_episode import WeighFlagsObservationStep
+
+            if getattr(ctx.runtime.cfg, "variant", "V0") != "V0":
+                raise ValueError("--strategy.episode_format=full builds observation.state itself; use --variant=V0")
+            self._flags = WeighFlagsObservationStep()
+            pipeline_obs = ctx.processors.robot_observation_processor
+            pipeline_obs.steps = list(pipeline_obs.steps) + [self._flags]
 
         self._out = Path(cfg.output_dir) / datetime.now().strftime("%Y%m%d_%H%M%S")
         self._out.mkdir(parents=True, exist_ok=False)
@@ -303,7 +308,7 @@ class WeightSortStrategy(BaseStrategy):
         engine.resume()
         start = time.perf_counter()
         if detect_grasp:
-            self._grasp.reset(self._tcp_z(robot.get_observation()))
+            self._grasp.reset()
         grasped = False
         try:
             while not ctx.runtime.shutdown_event.is_set():
@@ -344,7 +349,8 @@ class WeightSortStrategy(BaseStrategy):
         cfg = self.config
         if cfg.pick_source == "policy":
             assert timer is not None
-            return self._run_policy(ctx, timer, cfg.pick_task, cfg.pick_timeout_s, detect_grasp=True)
+            task = cfg.full_task if cfg.episode_format == "full" else cfg.pick_task
+            return self._run_policy(ctx, timer, task, cfg.pick_timeout_s, detect_grasp=True)
         robot = ctx.hardware.robot_wrapper
         start = time.perf_counter()
         z0 = self._tcp_z(robot.get_observation())
@@ -358,26 +364,39 @@ class WeightSortStrategy(BaseStrategy):
         cfg = self.config
         if cfg.place_source == "policy":
             assert timer is not None
-            task = cfg.place_left_task if bin_name == "left" else cfg.place_right_task
-            self._run_policy(ctx, timer, task, cfg.place_duration_s, detect_grasp=False)
+            self._run_policy(ctx, timer, self._place_task(bin_name), cfg.place_duration_s, detect_grasp=False)
         else:
             self._play(ctx, f"place_{bin_name}")
 
+    def _place_task(self, bin_name: str) -> str:
+        cfg = self.config
+        if cfg.episode_format == "full":
+            return cfg.full_task
+        return cfg.place_left_task if bin_name == "left" else cfg.place_right_task
+
     # ------------------------------------------------------------------ program phases
 
-    def _weigh_once(self) -> dict[str, float]:
+    def _weigh_once(self, keep_grip: bool = False) -> Any:
+        """Move to the weigh pose and weigh; returns the ``WeighRunResult``.
+
+        ``keep_grip`` keeps the gripper target the policy left (the full-episode recordings keep
+        the operator's grip); otherwise the gripper closes to ``gripper_close_pos`` (E033).
+        """
         from lerobot.robots.so_follower.leader_alignment import read_goal_positions
 
         self._weigh_pipeline.reset()  # the estimator was not fed during the policy phase
         # Start from the last commanded goal, not the measured pose: the gap is what holds the arm up
-        # and squeezes the object. The gripper goes straight to the closing target (never looser).
+        # and squeezes the object. The gripper goes straight to its target (never looser).
         start = read_goal_positions(self._routine.robot)
-        self._routine.move_to(self._weigh_pose, start=start, gripper_immediate=True)
-        return self._routine.run(self._weigh_pose).means
+        bottom = self._weigh_pose.copy()
+        if keep_grip:
+            bottom[5] = float(start["gripper.pos"])
+        self._routine.move_to(bottom, start=start, gripper_immediate=True)
+        return self._routine.run(bottom)
 
     def _measure_empty(self, ctx: RolloutContext, trial: int) -> None:
         input("Gripper must be EMPTY for the empty reference. Press Enter to measure it... ")
-        self._empty_means = self._weigh_once()
+        self._empty_means = self._weigh_once().means
         self._empty_ref_trial = trial
         logger.info("Empty reference: %s", {k: round(v, 3) for k, v in self._empty_means.items()})
         self.return_to_initial_position(ctx.hardware)
@@ -389,10 +408,24 @@ class WeightSortStrategy(BaseStrategy):
         weighing suffices; with one baseline an UNSURE verdict is re-weighed up to max_weigh_attempts.
         """
         assert self._empty_means is not None
+        keep_grip = self.config.keep_grip_while_weighing
+        if self._classifier is not None:
+            from lerobot.robots.so_follower.dynamics.weigh_routine import Verdict
+            from lerobot.robots.so_follower.weight_classifier import delta_features, weighing_values
+
+            result = self._weigh_once(keep_grip)
+            x = delta_features(weighing_values(result.means, result.strokes), self._empty_means,
+                               self._classifier.feature_names)
+            p_heavy = float(self._classifier.probability(x)[0])
+            label = "HEAVIER" if p_heavy >= 0.5 else "LIGHTER"
+            logger.info("Classifier: P(heavy) = %.3f -> %s", p_heavy, label)
+            # z_score carries the log-odds so choose_bin and trials.csv keep working
+            log_odds = float(np.log(max(p_heavy, 1e-9) / max(1 - p_heavy, 1e-9)))
+            return Verdict(label, log_odds), p_heavy, 1
         mean_key = self._reference.feature_key.removeprefix("delta_")
         verdict, delta = None, float("nan")
         for attempt in range(1, self.config.max_weigh_attempts + 1):
-            means = self._weigh_once()
+            means = self._weigh_once(keep_grip).means
             delta = means[mean_key] - self._empty_means[mean_key]
             verdict = self._reference.classify(delta, self.config.n_sigma)
             logger.info("Weighing %d: %s %+.3f N -> %s (%+.1f sd)", attempt, mean_key, delta, verdict.label,
@@ -440,6 +473,8 @@ class WeightSortStrategy(BaseStrategy):
                 except ValueError:
                     row["true_mass_g"] = ""
 
+                if self._flags is not None:
+                    self._flags.set(weighed=False, is_heavy=False)
                 grasped, pick_s = self._pick(ctx, timer, trial)
                 row.update(pick_ok=int(grasped), pick_s=round(pick_s, 2))
                 if not grasped:
@@ -450,10 +485,12 @@ class WeightSortStrategy(BaseStrategy):
                 else:
                     verdict, delta, attempts = self._classify()
                     bin_name, decided = choose_bin(verdict.label, verdict.z_score, cfg.heavy_bin)
-                    task = cfg.place_left_task if bin_name == "left" else cfg.place_right_task
+                    task = self._place_task(bin_name)
                     row.update(weigh_attempts=attempts, verdict=verdict.label, z_score=round(verdict.z_score, 2),
                                decided=decided, bin=bin_name, delta=round(delta, 4), place_task=task)
                     logger.info("Trial %d: %s -> %s bin", trial, decided, bin_name)
+                    if self._flags is not None:
+                        self._flags.set(weighed=True, is_heavy=decided == "HEAVIER")
                     self._place(ctx, timer, bin_name)
 
                 self.return_to_initial_position(ctx.hardware)

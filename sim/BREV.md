@@ -433,6 +433,17 @@ done
 - 結果在 `outputs/weight_sort_sim_full_<日期>`（整段）和 `outputs/weight_sort_sim_<日期>`（分段）。
 - 只有一個 run 時不用合併（工具至少要兩個），下一步直接用那個 run 的 `dataset_complete` 和 `dataset_split`。
 - 出現 `Could not load libtorchcodec` 的長警告不影響，會自動改用 pyav。
+- 合併時出現 `non monotonically increasing dts` 然後失敗：有些 run 的影片時間基準不同（2026-12-08 遇到：3 個 run 的 `dataset_complete` 在 Mac 上重新編碼過，是 1/15360，其他是 1/90000）。
+  先檢查，再把不同的那幾個檔案只改時間基準、不重新編碼（畫面和時間都不變），刪掉沒合併完的輸出資料夾後重跑：
+
+  ```bash
+  python -c "
+  import av, glob
+  for f in sorted(glob.glob('outputs/sim_weight_sort/2*/dataset_complete/videos/*/*/*.mp4')):
+      with av.open(f) as c: print(c.streams.video[0].time_base, f)" | sort | uniq -c -w 8
+  # 對每個 1/15360 的檔案 F：
+  ffmpeg -v error -i "$F" -c copy -video_track_timescale 90000 -movflags +faststart "$F.tmp.mp4" && mv "$F.tmp.mp4" "$F"
+  ```
 - 2026-12-07 實測：兩個資料集（23 + 24 段）合併成 47 段、24977 幀，可以用 `LeRobotDataset` 讀。
 
 **5. 確認合併結果**（兩個資料集都做，`DST` 換成上面的資料夾）
@@ -466,7 +477,7 @@ PY
 - 在別的機器（例如 Brev 訓練機）讀的時候用 `--dataset.repo_id=<你的 hf 帳號>/weight_sort_sim`，要有能讀私人資料集的 token。
 - 每次合併上傳用了哪些 run（時間戳）、哪些 seed、哪個 commit，記下來。
 
-【未驗證】第 6 步的上傳還沒實際跑過。
+2026-12-08 實際跑過：79 個完整輪次 → `coconut19/weight_sort_sim_full`（316 條整段）和 `coconut19/weight_sort_sim`（632 條分段），都是私人。
 
 **實機資料不要跟模擬資料合併**：實機錄的 `observation.state` 是 124 維（還有電流、負載等）加上 `observation.hpi`，
 模擬只有 6 維，欄位不同，合併工具會拒絕。實機資料另外上傳成自己的資料集（`docs/project/THOR_TODO.md` §8）。

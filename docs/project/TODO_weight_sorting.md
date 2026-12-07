@@ -95,3 +95,23 @@
 - 微調 GR00T N1.7（branch `groot-n1.7-force`）
 - [x] 流程控制程式：把 ① GR00T 夾取 → ② 秤重 → ③ GR00T 放置 串起來 → 2026-12-01 寫成 `scripts/hpi_sort_by_weight.py`（`--strategy.type=weight_sort`，`src/lerobot/rollout/strategies/weight_sort.py`），只用假模型、假手臂測過（THOR_TODO §10.1）
 - 之後可以比較：V4（力放在 state 裡）端到端學習分類，對照「程式秤重 + 換指令」
+
+## C. 輕重分類器（2026-12-08 決定）
+
+N1.7 學整段動作（夾取 → 程式秤重 → 放置），**輕重由獨立的分類器判斷**，結果寫進觀測的兩個欄位
+`weighed`、`is_heavy`（秤完前 0/0，輕 1/0，重 1/1；只加在實機資料，模擬不加）。
+**B1（整段版 + 這兩個欄位）只用實機資料訓練**（2026-12-08 決定）；模擬資料只用在 A（分段版）。
+N1.7 只看當下一幀
+（`n_obs_steps = 1`），自己判斷輕重不可靠，所以分開做。
+
+**依據（E033，30 g / 50 g 各 3 次，樣本很少）**：第一下往上的 `delta_fz_slef_up` 平均已分得開
+（30 g 0.69–0.81、50 g 0.97–1.03 N，不重疊），但逐幀只有 25/45 幀分得開 → 分類器要看一整段、取平均。
+
+- [ ] 資料：新的實機整段錄製每條都存力矩欄位、各段起訖幀、真實重量（照隨機表），收資料時就有分類器的標籤（程式已寫，`REAL_DATA_COLLECTION.md` §4）
+- [ ] 特徵：每一下往上／往下的 `fz`、`fz_slef` 平均（扣掉當次 session 的空夾爪參考）；另外試「只用夾取抬起那一段」
+- [ ] 模型：先用簡單的（例如邏輯迴歸），**一定要和現有的中間值門檻 `classify_two_references` 比**，沒比較好就用門檻
+- [ ] 驗證：依日期／session 分開做交叉驗證，不要隨機拆（同一天的資料很像，會高估正確率）
+- [ ] 執行時接到流程控制：秤重完 → 分類器 → 填 `weighed`、`is_heavy`
+- [x] 程式碼（2026-12-08，只用假資料測過）：錄製 `lerobot-record --weight_sort.*`（`robots/so_follower/weight_sort_episode.py`）；
+  轉資料集 `scripts/hpi_weight_sort_dataset.py`；分類器 `robots/so_follower/weight_classifier.py` + `scripts/hpi_train_weight_classifier.py`；
+  部署 `--strategy.episode_format=full --strategy.classifier_path=...`（THOR_TODO §10.1.1）

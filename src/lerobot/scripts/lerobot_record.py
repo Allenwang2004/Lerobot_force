@@ -91,9 +91,12 @@ lerobot-record \\
 
 import logging
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from pprint import pformat
+from typing import TYPE_CHECKING
+
+import numpy as np
 
 from lerobot.cameras import CameraConfig  # noqa: F401
 from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
@@ -139,6 +142,13 @@ from lerobot.robots import (  # noqa: F401
 from lerobot.robots.so_follower.dynamics.torque_estimator_processor import (
     get_so_motor_names,
     make_so_torque_pipeline_steps,
+)
+from lerobot.robots.so_follower.weight_sort_episode import (
+    PICK_TASK,
+    PLACE_TASKS,
+    FullEpisodeController,
+    append_episode_entry,
+    bin_for,
 )
 from lerobot.robots.utils import check_control_rate, episode_ended, start_episode
 from lerobot.teleoperators import (  # noqa: F401
@@ -202,6 +212,43 @@ def _prepare_episode_start(
     )
 
 
+if TYPE_CHECKING:
+    from lerobot.robots.so_follower.dynamics.weigh_routine import WeighRoutine
+
+
+def _weigh_empty_reference(
+    robot: Robot, teleop: Teleoperator, routine: "WeighRoutine", bottom: np.ndarray, cfg: "RecordConfig", events: dict
+) -> dict[str, float] | None:
+    """Weigh the empty, closed gripper at the weigh pose (not recorded), then wait for the leader.
+
+    Returns the run means (``fz_up``, ``fz_slef_up``, ...), or None when recording was stopped.
+    """
+    from lerobot.robots.so_follower.leader_alignment import read_goal_positions, wait_for_leader_alignment
+
+    input("Empty reference: make sure the gripper holds nothing, then press Enter... ")
+    routine.move_to(bottom, start=read_goal_positions(robot))
+    means = routine.run(bottom).means
+    logging.info("Empty reference: %s", {k: round(v, 4) for k, v in means.items()})
+    print("Move the leader arm to match the follower (errors in deg, leader - follower):")
+    if not wait_for_leader_alignment(
+        robot, teleop, tol_deg=cfg.leader_align_tol_deg, should_abort=lambda: events["stop_recording"]
+    ):
+        return None
+    return means
+
+
+def _ask_mass(masses_g: list[float]) -> float:
+    """Ask the operator for the mass of the next box (one of ``masses_g``)."""
+    while True:
+        answer = input(f"Mass of this box in g {[int(m) if m.is_integer() else m for m in masses_g]}: ").strip()
+        try:
+            mass = float(answer)
+        except ValueError:
+            continue
+        if mass in masses_g:
+            return mass
+
+
 def _resolve_dataset_create_root(dataset_root: str | Path | None) -> Path | None:
     """Use a fresh local root when the requested create-only root already exists.
 
@@ -223,6 +270,35 @@ def _resolve_dataset_create_root(dataset_root: str | Path | None) -> Path | None
         fallback_root,
     )
     return fallback_root
+
+
+@dataclass
+class WeightSortRecordConfig:
+    """Full weight-sorting episodes (one box each; robots/so_follower/weight_sort_episode.py).
+
+    Off unless ``pose_file`` is set. Then every episode is: teleop pick -> the program moves to the
+    weigh pose and runs the E033 weighing strokes (recorded) -> the follower holds until the leader
+    matches it (not recorded) -> teleop place. Use with --dataset.single_task="Sort the object by
+    weight", --estimation_method=ekf and --use_static_gate=false.
+    """
+
+    # Weigh pose saved by scripts/hpi_weigh_routine.py set_pose
+    pose_file: str | None = None
+    # (light, heavy) box masses in g; the operator types the mass of each box before its episode
+    masses_g: list[float] = field(default_factory=lambda: [30.0, 50.0])
+    # Bin of the heavy box ("left" or "right"); the light one goes to the other bin
+    heavy_bin: str = "right"
+    # Pick -> weighing hand-over: squeeze (gripper current) held this long, TCP this far above
+    # its height when the squeeze started. Same values as the weight_sort rollout.
+    min_gripper_current: float = 10.0
+    grasp_hold_s: float = 0.5
+    lift_min_m: float = 0.08
+    # Weigh the empty, closed gripper (not recorded) before the first episode and every N episodes
+    empty_reference_every: int = 10
+
+    @property
+    def enabled(self) -> bool:
+        return self.pose_file is not None
 
 
 @dataclass
@@ -275,6 +351,7 @@ class RecordConfig:
     episode_start_gripper_close_pos: float = 0.0
     # Leader/follower agreement (deg) required before an episode starts from the saved pose.
     leader_align_tol_deg: float = 3.0
+    weight_sort: WeightSortRecordConfig = field(default_factory=WeightSortRecordConfig)
 
     def __post_init__(self):
         if self.teleop is None:
@@ -283,6 +360,14 @@ class RecordConfig:
                 "Use --teleop.type=... to specify one. "
                 "For policy-based deployment, use lerobot-rollout instead."
             )
+        if self.weight_sort.enabled:
+            if self.episode_start_pose_file is not None:
+                raise ValueError("--weight_sort.pose_file and --episode_start_pose_file cannot be combined")
+            if not self.enable_torque_estimator or self.estimation_method != "ekf" or self.use_static_gate is not False:
+                raise ValueError("--weight_sort needs --enable_torque_estimator=true --estimation_method=ekf "
+                                 "--use_static_gate=false (the weighing must match E033)")
+            if self.weight_sort.heavy_bin not in ("left", "right") or len(self.weight_sort.masses_g) != 2:
+                raise ValueError("--weight_sort.heavy_bin must be left or right and masses_g two values")
 
 
 """ --------------- record_loop() data flow --------------------------
@@ -334,6 +419,7 @@ def record_loop(
     display_compressed_images: bool = False,
     timer: CycleTimer | None = None,
     motor_names: list[str] | None = None,
+    controller: FullEpisodeController | None = None,
 ) -> None:
     """Drive the robot from the teleoperator at *fps*, optionally recording each frame.
 
@@ -343,6 +429,10 @@ def record_loop(
     statistics span the whole session and are reported per episode.  Without it each
     call gets a private timer: identical pacing and identical slow-loop warnings, just
     no end-of-run summary, since a single phase has no run to summarise.
+
+    *controller* (weight sorting, :class:`FullEpisodeController`) can take the arm over from the
+    leader each tick: scripted ticks send and record its action; paused ticks send its hold
+    action, record nothing and do not count towards *control_time_s*.
     """
     if dataset is not None and dataset.fps != fps:
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
@@ -381,8 +471,11 @@ def record_loop(
 
     no_action_count = 0
     timestamp = 0.0
+    paused_s = 0.0
     start_episode_t = time.perf_counter()
     while timestamp < control_time_s:
+        tick_start = time.perf_counter()
+        record_frame = dataset is not None
         # Checked before `tick()`: this iteration is not a control tick, so it should not
         # be timed as one.
         if events["exit_early"]:
@@ -413,6 +506,12 @@ def record_loop(
                 act_processed_teleop = teleop_action_processor((act, obs))
                 action_values = act_processed_teleop
                 robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
+                if controller is not None:
+                    step = controller.step(obs_processed, act, tick_start - start_episode_t - paused_s)
+                    if step.mode != "teleop":
+                        action_values = step.action
+                        robot_action_to_send = robot_action_processor((step.action, obs))
+                        record_frame = record_frame and step.mode == "script"
 
             elif multi_teleop is not None:
                 arm_teleop, keyboard_teleop = multi_teleop
@@ -450,7 +549,7 @@ def record_loop(
             _sent_action = robot.send_action(robot_action_to_send)
 
         # Write to dataset
-        if dataset is not None:
+        if record_frame:
             with timer.section("record"):
                 action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
                 frame = {**observation_frame, **action_frame, "task": single_task}
@@ -483,7 +582,9 @@ def record_loop(
 
         timer.wait()
 
-        timestamp = time.perf_counter() - start_episode_t
+        if dataset is not None and not record_frame:
+            paused_s += time.perf_counter() - tick_start  # an unrecorded tick does not use episode time
+        timestamp = time.perf_counter() - start_episode_t - paused_s
 
 
 @parser.wrap()
@@ -627,6 +728,42 @@ def record(
                 raise ValueError("--episode_start_pose_file needs exactly one teleoperator (the leader arm)")
             start_pose = load_pose_file(cfg.episode_start_pose_file, robot_id=cfg.robot.id)
 
+        sort = cfg.weight_sort
+        controller = None
+        if sort.enabled:
+            from lerobot.robots.so_follower.dynamics.offline_recompute import build_pinocchio_context
+            from lerobot.robots.so_follower.dynamics.weigh_routine import (
+                WeighRoutine,
+                WeighRoutineConfig,
+                solve_stroke_top,
+                tcp_jacobian_z,
+            )
+            from lerobot.robots.so_follower.leader_alignment import SO_MOTORS, load_pose_file
+
+            if not isinstance(teleop, Teleoperator):
+                raise ValueError("--weight_sort needs exactly one teleoperator (the leader arm)")
+            weigh_cfg = WeighRoutineConfig(fps=float(cfg.dataset.fps))
+            pin_ctx = build_pinocchio_context(cfg.robot.type)
+            pose = load_pose_file(sort.pose_file, robot_id=cfg.robot.id)
+            weigh_pose = np.array([pose[f"{m}.pos"] for m in SO_MOTORS], dtype=float)
+            controller = FullEpisodeController(
+                weigh_pose=weigh_pose,
+                tcp_z=lambda q: float(tcp_jacobian_z(q, pin_ctx)[0][2]),
+                stroke_top=lambda q: solve_stroke_top(q, weigh_cfg.stroke_height_m, pin_ctx, weigh_cfg),
+                weigh=weigh_cfg,
+                min_gripper_current=sort.min_gripper_current,
+                grasp_hold_s=sort.grasp_hold_s,
+                lift_min_m=sort.lift_min_m,
+                align_tol_deg=cfg.leader_align_tol_deg,
+            )
+            routine = WeighRoutine(robot, robot_observation_processor, pin_ctx, weigh_cfg)
+            empty_bottom = weigh_pose.copy()
+            empty_bottom[5] = cfg.episode_start_gripper_close_pos
+            session = time.strftime("%Y%m%d_%H%M%S")
+            empty_reference: dict | None = None
+            empty_count = 0
+            episodes_since_empty = 0
+
         if not cfg.dataset.streaming_encoding:
             logging.info(
                 "Streaming encoding is disabled. If you have capable hardware, consider enabling it for way faster episode saving. --dataset.streaming_encoding=true --dataset.encoder_threads=2 # --dataset.rgb_encoder.vcodec=auto. More info in the documentation: https://huggingface.co/docs/lerobot/streaming_video_encoding"
@@ -641,6 +778,23 @@ def record(
                     if not _prepare_episode_start(robot, teleop, start_pose, cfg, events):
                         break
                     timer.restart()  # the preparation is not loop time
+                if controller is not None:
+                    if empty_reference is None or episodes_since_empty >= sort.empty_reference_every:
+                        empty_reference = _weigh_empty_reference(robot, teleop, routine, empty_bottom, cfg, events)
+                        if empty_reference is None:
+                            break
+                        append_episode_entry(dataset.root, {
+                            "kind": "empty_reference", "session": session, "index": empty_count,
+                            "weigh_means": empty_reference, "weigh": asdict(weigh_cfg),
+                        })
+                        empty_count += 1
+                        episodes_since_empty = 0
+                    mass_g = _ask_mass(sort.masses_g)
+                    is_heavy, bin_name = bin_for(mass_g, tuple(sort.masses_g), sort.heavy_bin)
+                    print(f"{'Heavy' if is_heavy else 'Light'} box: place it in the {bin_name.upper()} bin.")
+                    controller.start_episode()
+                    frames_before = dataset.meta.total_frames
+                    timer.restart()  # the prompts are not loop time
                 log_say(f"Recording episode {episode_index}", cfg.play_sounds)
                 record_loop(
                     robot=robot,
@@ -658,7 +812,22 @@ def record(
                     display_compressed_images=display_compressed_images,
                     timer=timer,
                     motor_names=active_motor_names or None,
+                    controller=controller,
                 )
+                entry = None
+                if controller is not None:
+                    if controller.phase not in ("pick", "place"):
+                        # Ended while the program held the arm: hand back only once the leader matches,
+                        # otherwise the follower would jump to the leader in the reset phase.
+                        from lerobot.robots.so_follower.leader_alignment import wait_for_leader_alignment
+
+                        print("\nThe episode ended while the program held the arm. Match the leader to the follower:")
+                        wait_for_leader_alignment(robot, teleop, tol_deg=cfg.leader_align_tol_deg)
+                    if not events["rerecord_episode"]:
+                        entry = controller.finish_episode()
+                        if entry is None:
+                            logging.warning("The episode ended before the place started; it is discarded")
+                            events["rerecord_episode"] = True
 
                 # Execute a few seconds without recording to give time to manually reset the environment
                 # Skip reset for the last episode to be recorded
@@ -694,6 +863,18 @@ def record(
 
                 dataset.save_episode()
                 recorded_episodes += 1
+                if entry is not None:
+                    saved = dataset.meta.total_frames - frames_before
+                    if saved != entry["length"]:
+                        raise RuntimeError(f"Episode {episode_index}: {saved} frames saved, controller counted "
+                                           f"{entry['length']}; the segments would be wrong")
+                    append_episode_entry(dataset.root, {
+                        "kind": "episode", "episode_index": episode_index, "session": session,
+                        "empty_reference_index": empty_count - 1, "mass_g": mass_g, "is_heavy": is_heavy,
+                        "bin": bin_name, "task": cfg.dataset.single_task,
+                        "split_tasks": {"pick": PICK_TASK, "place": PLACE_TASKS[bin_name]}, **entry,
+                    })
+                    episodes_since_empty += 1
                 # Close the window on the episode just saved.  The digest is emitted on
                 # the next episode's first tick, so the reset phase, `save_episode` and
                 # the spoken prompts in between are excluded from the cadence instead of
