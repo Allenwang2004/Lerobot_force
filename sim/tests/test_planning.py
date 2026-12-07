@@ -238,3 +238,26 @@ def test_session_does_not_sweep_through_boxes(planner: Planner, order_g: tuple[i
     np.testing.assert_allclose(q, REST_POSE_SIM)
     hits = [h for h in hits if h is not None]
     assert not hits, [(h.segment, round(h.depth_m, 3)) for h in hits]
+
+
+def test_recorder_end_pose_check_matches_the_sim():
+    """lerobot-record --weight_sort refuses to end a place until the arm is where the sim's place
+    ends (EndPoseCheck): its constants must be the sim's, and the sim's ready poses must pass."""
+    episode = pytest.importorskip("lerobot.robots.so_follower.weight_sort_episode")
+    lay = TaskLayout()
+    kin = Kinematics("urdf")
+    check = episode.EndPoseCheck(tcp_position=lambda q: kin.fk(np.deg2rad(np.asarray(q)[:5]))[:3, 3])
+    np.testing.assert_allclose(check.stack_xy_m, lay.stack_xy)
+    np.testing.assert_allclose(check.rest_pose, REST_POSE_REAL)
+    planner = Planner(Kinematics("usd"), MotionConfig())
+    names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+    for n_left in (1, 2, 3):  # the next box, after a place of box 1..3 of the stack
+        q_real = planner.ready_pose(lay.stack_grasp_point(n_left))  # deg, gripper 0-100
+        obs = {f"{m}.pos": float(v) for m, v in zip(names, q_real, strict=True)}
+        obs["gripper.current_raw"] = 0.0
+        assert check.blocker(obs, last_box=False) is None, (n_left, check.blocker(obs, last_box=False))
+        assert check.blocker(obs, last_box=True) is not None  # the last box must go to rest
+    rest = {f"{m}.pos": float(v) for m, v in zip(names, REST_POSE_REAL, strict=True)}
+    rest["gripper.current_raw"] = 0.0
+    assert check.blocker(rest, last_box=True) is None
+    assert check.blocker(rest, last_box=False) is not None  # too low and away from the stack

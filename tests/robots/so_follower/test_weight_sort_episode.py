@@ -222,3 +222,29 @@ def test_policy_weigh_monitor_times_out_without_a_stroke():
     for i in range(60):
         monitor.update(0.2 + i / FPS, pose, 20.0, 0.12, {f: 0.0 for f in FEATURES})
     assert monitor.phase == "failed"
+
+
+def test_end_pose_check_refuses_until_ready_or_rest():
+    from lerobot.robots.so_follower.weight_sort_episode import EndPoseCheck
+
+    check = EndPoseCheck(tcp_position=lambda q: np.array([0.30 - 0.001 * q[0], 0.0, 0.002 * q[1]]))
+
+    def obs(q, gripper=100.0, current=0.0):
+        values = {f"{m}.pos": float(v) for m, v in zip(SO_MOTORS, q, strict=True)}
+        values.update({"gripper.pos": gripper, "gripper.current_raw": current})
+        return values
+
+    ready = [0.0, 70.0, 0.0, 0.0, 0.0, 100.0]  # TCP 14 cm high, 1.5 cm from the stack
+    assert check.blocker(obs(ready), last_box=False) is None
+    assert "raise" in check.blocker(obs([0.0, 40.0, 0, 0, 0, 100.0]), last_box=False)
+    assert "over the stack" in check.blocker(obs([200.0, 70.0, 0, 0, 0, 100.0]), last_box=False)
+    assert "open" in check.blocker(obs(ready, gripper=10.0), last_box=False)
+    assert "holds" in check.blocker(obs(ready, current=20.0), last_box=False)
+    assert "rest pose" in check.blocker(obs(ready), last_box=True)
+    assert check.blocker(obs([-8.5, -101.5, 96.8, 79.3, 86.5, 0.4]), last_box=True) is None
+
+    ctl = _controller()
+    ctl.end_pose = check
+    ctl.start_episode(last_box=True)
+    ctl.step(_values(POSE, 3.0), _values(POSE), 0.0)
+    assert ctl.end_blocker() is None  # only the place is checked

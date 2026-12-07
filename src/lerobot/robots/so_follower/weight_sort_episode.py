@@ -230,6 +230,53 @@ def _positions(values: dict[str, Any]) -> np.ndarray:
 
 
 @dataclass
+class EndPoseCheck:
+    """Where a recorded place must end, as in the sim data.
+
+    Boxes 1..n-1 of a stack: the arm waits at the next box's ready point (sim planner
+    ``ready_pose``): TCP at least ``ready_min_z_m`` high, within ``ready_max_dist_m`` (horizontal)
+    of the stack centre, gripper open and empty. The stack's last box: the rest pose, every arm
+    joint within ``rest_tol_deg``. Lengths in m in the URDF base frame, angles in deg.
+    """
+
+    tcp_position: Callable[[np.ndarray], np.ndarray]  # (6,) deg -> (3,) m
+    stack_xy_m: tuple[float, float] = (0.3146, 0.0)  # sim layout.py: 25 cm past the base front edge
+    ready_min_z_m: float = 0.12  # sim ready point: TCP at least 13 cm (planner ready_z_m), 1 cm slack
+    ready_max_dist_m: float = 0.12  # sim ready point: 4-10 cm from the box centre
+    open_gripper_min: float = 50.0  # the sim ends with the gripper open (100)
+    max_gripper_current: float = 10.0  # empty: no squeeze
+    rest_pose: tuple[float, ...] = (-8.5, -101.5, 96.8, 79.3, 86.5, 0.4)  # sim kinematics REST_POSE_REAL
+    rest_tol_deg: float = 10.0
+
+    def blocker(self, obs: dict[str, Any], last_box: bool) -> str | None:
+        q = _positions(obs)
+        if last_box:
+            error = np.abs(q[:5] - np.asarray(self.rest_pose)[:5])
+            if float(error.max()) > self.rest_tol_deg:
+                worst = SO_MOTORS[int(error.argmax())]
+                return (
+                    f"last box of the stack: go back to the rest pose ({worst} is {error.max():.0f} deg off)"
+                )
+            return None
+        xyz = np.asarray(self.tcp_position(q), dtype=float)
+        dist = float(np.hypot(*(xyz[:2] - np.asarray(self.stack_xy_m))))
+        reasons = []
+        if xyz[2] < self.ready_min_z_m:
+            reasons.append(
+                f"raise the gripper (TCP {xyz[2] * 100:.0f} cm, needs {self.ready_min_z_m * 100:.0f})"
+            )
+        if dist > self.ready_max_dist_m:
+            reasons.append(
+                f"move over the stack ({dist * 100:.0f} cm away, max {self.ready_max_dist_m * 100:.0f})"
+            )
+        if float(obs["gripper.pos"]) < self.open_gripper_min:
+            reasons.append("open the gripper")
+        if float(obs["gripper.current_raw"]) > self.max_gripper_current:
+            reasons.append("the gripper still holds something")
+        return "; ".join(reasons) or None
+
+
+@dataclass
 class FullEpisodeController:
     """Phase logic of one recorded weight-sorting episode (no hardware access).
 
@@ -250,13 +297,19 @@ class FullEpisodeController:
     align_gripper_tol: float = 2.0
     align_hold_s: float = 1.0
     report: Callable[[str], None] = print
+    # Where the place must end (as in the sim, sim/scripts/generate_demos.py): above the stack at
+    # the next box's ready point, or at the rest pose after the stack's last box. None: no check.
+    end_pose: EndPoseCheck | None = None
 
     def __post_init__(self) -> None:
         self.weigh_pose = np.asarray(self.weigh_pose, dtype=float)
         self._detector = GraspDetector(self.min_gripper_current, self.grasp_hold_s, self.lift_min_m)
         self.phase: str | None = None
 
-    def start_episode(self) -> None:
+    def start_episode(self, last_box: bool = False) -> None:
+        """``last_box``: the stack's last box (the place ends at the rest pose, not the ready point)."""
+        self.last_box = last_box
+        self.last_obs: dict[str, Any] | None = None
         self.phase = PICK
         self._detector.reset()
         self._frames = 0  # recorded frames so far
@@ -274,6 +327,7 @@ class FullEpisodeController:
         the torque estimator's ``*.estimated/tau_ext``); ``t`` is the episode time (s)."""
         if self.phase is None:
             raise RuntimeError("start_episode() must be called first")
+        self.last_obs = obs
         if self._sent is not None:  # this observation answers the previous weighing target
             self._log_weigh_sample(obs, *self._sent)
             self._sent = None
@@ -318,6 +372,15 @@ class FullEpisodeController:
             return ControlStep("pause", _as_action(self._hold))
 
         return self._recorded(ControlStep("teleop"))  # PLACE
+
+    def end_blocker(self) -> str | None:
+        """Why the episode may not end yet (checked on the last observation), or None.
+
+        Only the place is checked; ending earlier discards the episode anyway.
+        """
+        if self.phase != PLACE or self.end_pose is None or self.last_obs is None:
+            return None
+        return self.end_pose.blocker(self.last_obs, self.last_box)
 
     def _recorded(self, step: ControlStep) -> ControlStep:
         self._frames += 1

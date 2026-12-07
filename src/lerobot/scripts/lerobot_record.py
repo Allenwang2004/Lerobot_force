@@ -146,6 +146,7 @@ from lerobot.robots.so_follower.dynamics.torque_estimator_processor import (
 from lerobot.robots.so_follower.weight_sort_episode import (
     PICK_TASK,
     PLACE_TASKS,
+    EndPoseCheck,
     FullEpisodeController,
     append_episode_entry,
     bin_for,
@@ -297,6 +298,11 @@ class WeightSortRecordConfig:
     lift_min_m: float = 0.08
     # Weigh the empty, closed gripper (not recorded) before the first episode and every N episodes
     empty_reference_every: int = 10
+    # Boxes per stack: episode i is box (i mod n) + 1 of its stack. The place of boxes 1..n-1 must
+    # end at the next box's ready point above the stack, the last one at the rest pose (as in the
+    # sim); the end key is refused until then (EndPoseCheck in weight_sort_episode.py).
+    boxes_per_stack: int = 4
+    check_end_pose: bool = True
 
     @property
     def enabled(self) -> bool:
@@ -482,7 +488,12 @@ def record_loop(
         # be timed as one.
         if events["exit_early"]:
             events["exit_early"] = False
-            break
+            blocker = None
+            if controller is not None and not (events["rerecord_episode"] or events["stop_recording"]):
+                blocker = controller.end_blocker()
+            if blocker is None:
+                break
+            print(f"\nNot ending yet: {blocker}. Press the end key again when there.")
 
         timer.tick()
 
@@ -757,6 +768,9 @@ def record(
                 grasp_hold_s=sort.grasp_hold_s,
                 lift_min_m=sort.lift_min_m,
                 align_tol_deg=cfg.leader_align_tol_deg,
+                end_pose=(
+                    EndPoseCheck(lambda q: tcp_jacobian_z(q, pin_ctx)[0]) if sort.check_end_pose else None
+                ),
             )
             routine = WeighRoutine(robot, robot_observation_processor, pin_ctx, weigh_cfg)
             empty_bottom = weigh_pose.copy()
@@ -794,7 +808,11 @@ def record(
                     mass_g = _ask_mass(sort.masses_g)
                     is_heavy, bin_name = bin_for(mass_g, tuple(sort.masses_g), sort.heavy_bin)
                     print(f"{'Heavy' if is_heavy else 'Light'} box: place it in the {bin_name.upper()} bin.")
-                    controller.start_episode()
+                    box = episode_index % sort.boxes_per_stack
+                    last_box = box == sort.boxes_per_stack - 1
+                    print(f"Box {box + 1}/{sort.boxes_per_stack} of the stack: after the place, end at "
+                          + ("the REST pose." if last_box else "the next box's ready point above the stack."))
+                    controller.start_episode(last_box=last_box)
                     frames_before = dataset.meta.total_frames
                     timer.restart()  # the prompts are not loop time
                 log_say(f"Recording episode {episode_index}", cfg.play_sounds)
@@ -825,6 +843,12 @@ def record(
 
                         print("\nThe episode ended while the program held the arm. Match the leader to the follower:")
                         wait_for_leader_alignment(robot, teleop, tol_deg=cfg.leader_align_tol_deg)
+                    if not events["rerecord_episode"] and controller.phase == "place":
+                        blocker = controller.end_blocker()
+                        if blocker is not None:
+                            logging.warning("Episode time ran out before the end pose (%s); it is discarded. "
+                                            "Raise --dataset.episode_time_s if this repeats.", blocker)
+                            events["rerecord_episode"] = True
                     if not events["rerecord_episode"]:
                         entry = controller.finish_episode()
                         if entry is None:
