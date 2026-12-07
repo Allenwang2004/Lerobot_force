@@ -295,6 +295,10 @@ sudo docker ps            # 沒有任何容器 = 都跑完了
 
 每個程式最後一行是 `Wrote /work/Lerobot/outputs/sim_weight_sort/<時間戳> (N episodes)`。有 `Traceback` 的話，把那個 log 拿回來看。
 
+**Isaac Sim 偶爾會當掉**：log 裡有 `[crash] Crash detected` 而且沒有 `Wrote`，就是那個程式當掉了
+（2026-12-07 遇過兩次，都在啟動後幾分鐘內；原因不明，GPU 沒有錯誤）。它的輸出資料夾裡沒有 `generation.json`，資料不能用。
+處理：用**同一個 seed** 再跑一次（換一個新的 log 檔名），那個沒有 `generation.json` 的資料夾不用管，合併時會自動跳過（8.1）。
+
 **E. 把資料拿回 Mac，然後刪機器**
 
 在 **Mac** 上（影片只有 root 能讀，所以要 `--rsync-path="sudo rsync"`）：
@@ -377,27 +381,42 @@ hf auth login            # 貼上 token
 hf auth whoami           # 確認帳號
 ```
 
-**2. 合併成一個資料集**
+**2. 只留完整的輪次**
 
-每個程式各寫一個資料集（`outputs/sim_weight_sort/<時間戳>/dataset`），訓練只讀一個，所以先合併。
+一輪（session）4 顆盒子都夾起、放好才算完整。不完整的輪次缺的是後面（下層）的盒子，留著會讓上層的資料比下層多，
+所以每個 run 先過濾，只留完整輪次的 episode：
+
+```bash
+python sim/scripts/keep_complete_sessions.py outputs/sim_weight_sort/2*/
+```
+
+- 每個 run 會多一個 `dataset_complete/`（過濾後的資料集）和 `dataset_complete.json`（留了哪幾輪、刪了哪些 episode）。原本的 `dataset/` 不會被改。
+- 當掉的 run（沒有 `generation.json`）會被跳過；一個完整輪次都沒有的 run 不會寫出 `dataset_complete/`。
+- 已經有 `dataset_complete/` 的 run 會報錯、不會覆蓋。要重做，先刪掉那個 run 的 `dataset_complete/` 和 `dataset_complete.json`。
+- 2026-12-07 實測：seed 100 的 run 有 3 輪、15 段，只有第 1 輪完整，過濾後剩 8 段，可以用 `LeRobotDataset` 讀。
+
+**3. 合併成一個資料集**
+
+每個 run 各有一個資料集，訓練只讀一個，所以把過濾後的合併起來。
 `HF_USER` 換成你的帳號；`dst_root` 必須是還不存在的資料夾。
 
 ```bash
 HF_USER=<你的 hf 帳號>
 DST=outputs/sim_weight_sort_all_$(date +%Y%m%d)
-ROOTS=$(ls -d outputs/sim_weight_sort/2*/dataset | paste -sd, -)
-IDS=$(ls -d outputs/sim_weight_sort/2*/dataset | awk -F/ '{printf "%slocal/run_%s", (NR>1?",":""), $3}')
+# 只取有 dataset_complete/ 的 run（正常結束、而且至少有一個完整輪次）
+ROOTS=$(for d in outputs/sim_weight_sort/2*/; do [ -d "$d/dataset_complete" ] && echo "${d%/}/dataset_complete"; done | paste -sd, -)
+IDS=$(for d in outputs/sim_weight_sort/2*/; do [ -d "$d/dataset_complete" ] && echo "local/run_$(basename "$d")"; done | paste -sd, -)
 echo "合併 $(echo $ROOTS | tr , '\n' | wc -l) 個資料集"
 lerobot-aggregate-datasets \
   --src_repo_ids="[$IDS]" --src_roots="[$ROOTS]" \
   --dst_repo_id=$HF_USER/weight_sort_sim --dst_root=$DST
 ```
 
-- 只有一個資料集時不用合併（工具至少要兩個），下一步的 `DST` 直接用那個 `outputs/sim_weight_sort/<時間戳>/dataset`。
+- 只有一個資料集時不用合併（工具至少要兩個），下一步的 `DST` 直接用那個 `outputs/sim_weight_sort/<時間戳>/dataset_complete`。
 - 出現 `Could not load libtorchcodec` 的長警告不影響，會自動改用 pyav。
 - 2026-12-07 實測：兩個資料集（23 + 24 段）合併成 47 段、24977 幀，可以用 `LeRobotDataset` 讀。
 
-**3. 確認合併結果**
+**4. 確認合併結果**
 
 ```bash
 python -c "
@@ -406,9 +425,9 @@ print('episodes', i['total_episodes'], 'frames', i['total_frames'], 'fps', i['fp
 print(list(i['features']))"
 ```
 
-episode 數要等於所有 `Wrote ... (N episodes)` 的 N 加起來。
+episode 數要等於所有 `dataset_complete.json` 的 `episodes_kept` 加起來，而且是 8 的倍數（每個完整輪次 8 段）。
 
-**4. 上傳（私人資料集）**
+**5. 上傳（私人資料集）**
 
 用 LeRobot 自己的上傳，它會一起建立 LeRobot 讀資料集需要的版本 tag（`hf upload` 不會）：
 
@@ -425,7 +444,7 @@ PY
 - 在別的機器（例如 Brev 訓練機）讀的時候用 `--dataset.repo_id=<你的 hf 帳號>/weight_sort_sim`，要有能讀私人資料集的 token。
 - 每次合併上傳用了哪些 run（時間戳）、哪些 seed、哪個 commit，記下來。
 
-【未驗證】第 4 步的上傳還沒實際跑過。
+【未驗證】第 5 步的上傳還沒實際跑過。
 
 **實機資料不要跟模擬資料合併**：實機錄的 `observation.state` 是 124 維（還有電流、負載等）加上 `observation.hpi`，
 模擬只有 6 維，欄位不同，合併工具會拒絕。實機資料另外上傳成自己的資料集（`docs/project/THOR_TODO.md` §8）。
