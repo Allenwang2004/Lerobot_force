@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +108,98 @@ def linear_joint_path(start: np.ndarray, goal: np.ndarray, speed_deg_s: float, f
     return np.asarray([start + s * (goal - start) for s in np.linspace(0.0, 1.0, n + 1)[1:]])
 
 
+def height_strokes(
+    tcp_z: np.ndarray,
+    forces: dict[str, np.ndarray],
+    fps: float,
+    min_speed_m_s: float = 0.02,
+    min_run_s: float = 0.5,
+    edge_s: float = 0.25,
+    t: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """Stroke means found from the TCP height alone (no schedule), same rows as ``summarize_strokes``.
+
+    A frame moves up (down) when the TCP rises (falls) faster than ``min_speed_m_s``; runs shorter
+    than ``min_run_s`` are ignored; each up run and the next down run form one stroke; the first
+    ``edge_s`` of every run is dropped. Used where the policy makes the stroke, so the recorded
+    (scripted) and the deployed (policy) weighings are cut the same way.
+
+    Args:
+        tcp_z: (T,) TCP height in m, one value per frame.
+        forces: ``FEATURES`` -> (T,) vertical force in N.
+        fps: frame rate of evenly spaced samples (used when ``t`` is None).
+        t: (T,) sample times in s, for unevenly spaced samples (the rollout's loop).
+    """
+    z = np.asarray(tcp_z, dtype=float)
+    if len(z) < 3:
+        return []
+    times = np.arange(len(z)) / fps if t is None else np.asarray(t, dtype=float)
+    period = float(np.median(np.diff(times)))
+    speed = np.gradient(z, times)
+    direction = np.where(speed > min_speed_m_s, 1, np.where(speed < -min_speed_m_s, -1, 0))
+    runs = []  # (direction, start, end)
+    start = 0
+    for i in range(1, len(z) + 1):
+        if i == len(z) or direction[i] != direction[start]:
+            if direction[start] != 0 and times[i - 1] - times[start] + period >= min_run_s - 1e-9:
+                runs.append((int(direction[start]), start, i))
+            start = i
+    rows: list[dict[str, Any]] = []
+    stroke = -1
+    for sign, a, b in runs:
+        if sign > 0:
+            stroke += 1
+        elif stroke < 0:
+            continue  # a down run before the first up run is the approach, not a stroke
+        idx = np.arange(a, b)[times[a:b] >= times[a] + edge_s - 1e-9]
+        if len(idx) == 0:
+            continue
+        row: dict[str, Any] = {
+            "stroke": stroke,
+            "direction": "up" if sign > 0 else "down",
+            "n_frames": len(idx),
+        }
+        for f in FEATURES:
+            row[f] = float(np.mean(np.asarray(forces[f])[idx]))
+        rows.append(row)
+    return rows
+
+
+def weighing_summaries(frames: dict[str, np.ndarray], cfg: WeighRoutineConfig) -> dict[str, Any]:
+    """Stroke rows and run means cut by the schedule (``phase``/``stroke``) and by the TCP height.
+
+    ``frames`` needs ``phase``, ``stroke``, ``tcp_z`` and every name in ``FEATURES``.
+    """
+    by_schedule = summarize_strokes(frames, cfg)
+    by_height = height_strokes(
+        frames["tcp_z"],
+        {f: frames[f] for f in FEATURES},
+        cfg.fps,
+        min_run_s=cfg.stroke_duration_s / 2,
+        edge_s=cfg.edge_s,
+    )
+    return {
+        "strokes": by_schedule,
+        "weigh_means": run_means(by_schedule),
+        "strokes_height": by_height,
+        "weigh_means_height": run_means(by_height),
+    }
+
+
+def stroke_blocks(weigh_start: int, cfg: WeighRoutineConfig) -> list[list[int]]:
+    """Frame ranges [start, end) of every stroke (hold, up, hold, down) of a scripted weighing.
+
+    Follows ``build_stroke_trajectory``: warm-up, then per stroke 2 holds and 2 moves, then a final
+    hold. Cutting out strokes 1..n-1 leaves a continuous one-stroke weighing (each block starts and
+    ends at the weigh pose).
+    """
+    n_hold = int(round(cfg.hold_s * cfg.fps))
+    n_move = max(2, int(round(cfg.stroke_duration_s * cfg.fps)))
+    first = weigh_start + int(round(cfg.warmup_s * cfg.fps))
+    size = 2 * (n_hold + n_move)
+    return [[first + k * size, first + (k + 1) * size] for k in range(cfg.n_strokes)]
+
+
 def bin_for(mass_g: float, masses_g: tuple[float, float], heavy_bin: str) -> tuple[bool, str]:
     """(is_heavy, bin) of a box; ``masses_g`` = (light, heavy)."""
     if mass_g not in masses_g:
@@ -172,7 +264,7 @@ class FullEpisodeController:
         self._queue: list[tuple[np.ndarray, str, int]] = []  # (target, weigh phase, stroke)
         self._hold: np.ndarray | None = None
         self._sent: tuple[str, int] | None = None  # weigh phase / stroke of the last sent target
-        self._log: dict[str, list] = {"phase": [], "stroke": [], **{f: [] for f in FEATURES}}
+        self._log: dict[str, list] = {"phase": [], "stroke": [], "tcp_z": [], **{f: [] for f in FEATURES}}
         self._aligned_since: float | None = None
 
     # ------------------------------------------------------------------ per tick
@@ -251,7 +343,9 @@ class FullEpisodeController:
 
     def _log_weigh_sample(self, obs: dict[str, Any], weigh_phase: str, stroke: int) -> None:
         tau = np.array([float(obs[f"{j}.estimated/tau_ext"]) for j in STROKE_JOINTS])
-        jz = self._jacobian_z(_positions(obs))
+        q = _positions(obs)
+        jz = self._jacobian_z(q)
+        self._log["tcp_z"].append(self.tcp_z(q))
         self._log["phase"].append(weigh_phase)
         self._log["stroke"].append(stroke)
         self._log["fz"].append(float(obs["tcp/wrench/fz"]))
@@ -276,8 +370,9 @@ class FullEpisodeController:
         if self.phase != PLACE:
             return None
         frames = {k: np.asarray(v) for k, v in self._log.items()}
-        strokes = summarize_strokes(frames, self.weigh)
         b = self._bounds
+        if b[WEIGH] - b[TO_WEIGH] != len(frames["fz"]):
+            raise RuntimeError("weighing log and weigh segment differ in length")
         return {
             "length": self._frames,
             "segments": {
@@ -286,9 +381,91 @@ class FullEpisodeController:
                 WEIGH: [b[TO_WEIGH], b[WEIGH]],
                 PLACE: [b[PLACE], self._frames],
             },
-            "strokes": strokes,
-            "weigh_means": run_means(strokes),
+            "stroke_blocks": stroke_blocks(b[TO_WEIGH], self.weigh),
+            "weigh": asdict(self.weigh),
+            **weighing_summaries(frames, self.weigh),
         }
+
+
+@dataclass
+class PolicyWeighMonitor:
+    """Watches a policy that weighs by itself (B1, one stroke) and says when the stroke is done.
+
+    Phases: ``pick`` until :class:`GraspDetector` fires; ``approach`` until the arm joints are
+    within ``arrive_tol_deg`` of the weigh pose; ``weigh`` while it logs the TCP height and the
+    vertical forces, until the TCP has risen ``min_rise_m`` and come back within ``return_tol_m``
+    of where the weighing started, then stayed still for ``settle_s``; then ``done``. ``failed``
+    after ``timeout_s`` in ``weigh``. No hardware access: the rollout feeds every tick.
+    """
+
+    weigh_pose: np.ndarray  # (6,) deg; only the five arm joints are compared
+    fps: float  # nominal loop rate; the stroke is cut with the logged times
+    min_gripper_current: float = 10.0
+    grasp_hold_s: float = 0.5
+    lift_min_m: float = 0.08
+    arrive_tol_deg: float = 5.0
+    min_rise_m: float = 0.06
+    return_tol_m: float = 0.015
+    still_speed_m_s: float = 0.01
+    settle_s: float = 0.3
+    timeout_s: float = 20.0
+
+    def __post_init__(self) -> None:
+        self.weigh_pose = np.asarray(self.weigh_pose, dtype=float)
+        self._detector = GraspDetector(self.min_gripper_current, self.grasp_hold_s, self.lift_min_m)
+        self.reset()
+
+    def reset(self) -> None:
+        self.phase = PICK
+        self._detector.reset()
+        self.log: dict[str, list[float]] = {"t": [], "tcp_z": [], **{f: [] for f in FEATURES}}
+        self._t0: float | None = None
+        self._still_since: float | None = None
+
+    def update(
+        self, t: float, q: np.ndarray, gripper_current: float, tcp_z: float, forces: dict[str, float]
+    ) -> str:
+        """Feed one tick (time s, joints (6,) deg, raw gripper current, TCP height m, ``FEATURES``
+        forces N); returns the phase after it."""
+        if self.phase == PICK:
+            if self._detector.update(t, gripper_current, tcp_z):
+                self.phase = "approach"
+        elif self.phase == "approach":
+            if float(np.max(np.abs(np.asarray(q)[:5] - self.weigh_pose[:5]))) <= self.arrive_tol_deg:
+                self.phase = WEIGH
+                self._t0 = t
+        elif self.phase == WEIGH:
+            self.log["t"].append(t)
+            self.log["tcp_z"].append(tcp_z)
+            for f in FEATURES:
+                self.log[f].append(float(forces[f]))
+            z, times = np.asarray(self.log["tcp_z"]), self.log["t"]
+            risen = z.max() - z[0] >= self.min_rise_m
+            back = abs(tcp_z - z[0]) <= self.return_tol_m
+            dt = times[-1] - times[-2] if len(z) > 1 else 0.0
+            speed = abs(z[-1] - z[-2]) / dt if dt > 0 else 0.0
+            if risen and back and speed <= self.still_speed_m_s:
+                self._still_since = t if self._still_since is None else self._still_since
+                if t - self._still_since >= self.settle_s:
+                    self.phase = "done"
+            else:
+                self._still_since = None
+            if self.phase == WEIGH and self._t0 is not None and t - self._t0 > self.timeout_s:
+                self.phase = "failed"
+        return self.phase
+
+    def strokes(self, cfg: WeighRoutineConfig) -> list[dict[str, Any]]:
+        """Stroke rows of the logged weighing, cut by the TCP height with the same settings as the
+        recordings (``weighing_summaries``: half the scripted stroke duration, ``cfg.edge_s``)."""
+        log = {k: np.asarray(v) for k, v in self.log.items()}
+        return height_strokes(
+            log["tcp_z"],
+            {f: log[f] for f in FEATURES},
+            self.fps,
+            min_run_s=cfg.stroke_duration_s / 2,
+            edge_s=cfg.edge_s,
+            t=log["t"],
+        )
 
 
 def append_episode_entry(dataset_root: str | Path, entry: dict[str, Any]) -> None:

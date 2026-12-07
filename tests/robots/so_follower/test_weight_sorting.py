@@ -685,3 +685,106 @@ def test_full_format_needs_policy_phases():
         WeightSortStrategyConfig(weigh_session_dir="x", episode_format="full", place_source="replay").validate()
     with pytest.raises(ValueError):
         WeightSortStrategyConfig(weigh_session_dir="x", episode_format="middle").validate()
+
+
+def test_weight_sort_policy_weighs_one_stroke(monkeypatch, tmp_path):
+    """weigh_by=policy: the policy picks, moves to the weigh pose and makes one stroke; the program
+    only watches the TCP height, classifies the stroke and flips the flags to (1, heavy)."""
+    from threading import Event
+    from types import SimpleNamespace
+
+    import lerobot.robots.so_follower.dynamics.weigh_routine as wr
+    import lerobot.rollout.strategies.weight_sort as ws
+    from lerobot.robots.so_follower.dynamics.weigh_routine import WeighReference, WeighRoutineConfig
+    from lerobot.robots.so_follower.weight_classifier import WeightClassifier
+    from lerobot.robots.so_follower.weight_sort_episode import WeighFlagsObservationStep
+
+    fps = 100
+    weigh_pose = np.array([0.0, -40.0, 30.0, 60.0, 0.0, 0.0])
+    # TCP height: 1 cm per degree of shoulder_lift above the table pose
+    monkeypatch.setattr(wr, "tcp_jacobian_z", lambda q, ctx: (np.array([0, 0, 0.01 * (-20.0 - q[1]) + 0.05]),
+                                                              np.ones((3, 6))))
+    robot = _ArmWithGripperCurrent(_pos({**POSE, "gripper": 60.0}))
+    engine = _FakeEngine()
+    flags = WeighFlagsObservationStep()
+    seen = []
+    # policy script: close, lift 10 deg, go to the weigh pose, one 10 deg stroke, then place
+    plan = [{"gripper.pos": 20.0}] * 3
+    plan += [{"shoulder_lift.pos": -20.0 - i} for i in range(1, 11)] + [{}] * 20
+    plan += [{"shoulder_lift.pos": -40.0}] * 5
+    plan += [{"shoulder_lift.pos": -40.0 - 10 * i / 30} for i in range(1, 31)] + [{}] * 10
+    plan += [{"shoulder_lift.pos": -50.0 + 10 * i / 30} for i in range(1, 31)] + [{}] * 30
+
+    def fake_policy_step(obs_processed, obs_raw, ctx, interpolator, timer=None):
+        seen.append((engine.task, flags.weighed, flags.is_heavy))
+        step = plan.pop(0) if plan else {"gripper.pos": 60.0}
+        robot.send_action(step)
+
+    monkeypatch.setattr(ws, "send_next_action", fake_policy_step)
+    answers = iter(["", "50", "q"])
+    monkeypatch.setattr("builtins.input", lambda *a: next(answers))
+
+    cfg = ws.WeightSortStrategyConfig(weigh_session_dir="unused", output_dir=str(tmp_path), heavy_bin="right",
+                                      place_duration_s=0.1, grasp_hold_s=0.1, lift_min_m=0.08,
+                                      episode_format="full", weigh_by="policy", classifier_path="model.json")
+    cfg.validate()
+    strategy = ws.WeightSortStrategy(cfg)
+    strategy._engine, strategy._interpolator = engine, _FakeInterpolator()
+    strategy._reference = WeighReference([3.1], WeighRoutineConfig(stroke_duration_s=0.3, edge_s=0.05), "pose.json",
+                                         "delta_fz_slef_up", "s")
+    strategy._routine = SimpleNamespace(cfg=strategy._reference.routine)
+    strategy._weigh_pose = weigh_pose
+    strategy._pin_ctx = None
+    strategy._classifier = WeightClassifier(feature_names=("fz_up_s0",), segmentation="height",
+                                            mean=[0.0], scale=[1.0], weights=[5.0], bias=0.0)
+    strategy._empty_means, strategy._empty_ref_trial = None, -1
+    strategy._empty_summary = None
+    strategy._out = tmp_path
+    strategy._flags = flags
+
+    def empty_weighing(keep_grip=False):  # the empty reference: no force at all
+        frames = {"phase": np.array(["hold"]), "stroke": np.array([-1]), "tcp_z": np.zeros(1),
+                  "fz": np.zeros(1), "fz_slef": np.zeros(1)}
+        return SimpleNamespace(means={"fz_up": 0.0, "fz_slef_up": 0.0}, strokes=[], frames=frames)
+
+    monkeypatch.setattr(strategy, "_weigh_once", empty_weighing)
+    import lerobot.robots.so_follower.weight_sort_episode as wse
+
+    monkeypatch.setattr(wse, "weighing_summaries",
+                        lambda frames, cfg: {"weigh_means_height": {"fz_up": 0.0, "fz_slef_up": 0.0},
+                                             "strokes_height": [], "weigh_means": {}, "strokes": []})
+    fed = []
+
+    class _Estimator:
+        def __call__(self, obs):  # the heavy box: +1 N on the way up
+            fed.append(obs["shoulder_lift.pos"])
+            going_up = len(fed) > 1 and obs["shoulder_lift.pos"] < fed[-2]
+            return {"shoulder_lift.estimated/tau_ext": 0.0, "elbow_flex.estimated/tau_ext": 0.0,
+                    "tcp/wrench/fz": 1.0 if going_up else 0.0}
+
+        def reset(self):
+            fed.clear()
+
+    strategy._weigh_pipeline = _Estimator()
+    monkeypatch.setattr(strategy, "return_to_initial_position", lambda hw: True)
+    ctx = SimpleNamespace(
+        runtime=SimpleNamespace(shutdown_event=Event(), cadence_report=None,
+                                cfg=SimpleNamespace(fps=fps, use_torch_compile=False)),
+        hardware=SimpleNamespace(robot_wrapper=robot),
+        processors=SimpleNamespace(robot_observation_processor=lambda obs: obs),
+    )
+    strategy.run(ctx)
+
+    assert [e for e in engine.log if e.startswith("set_task")] == [f"set_task:{cfg.full_task}"]
+    assert seen[0] == (cfg.full_task, 0.0, 0.0)
+    assert seen[-1] == (cfg.full_task, 1.0, 1.0)
+    with open(tmp_path / "trials.csv", newline="") as f:
+        row = next(csv.DictReader(f))
+    assert row["pick_ok"] == "1" and row["bin"] == "right" and row["policy_strokes"] == "1"
+
+
+def test_policy_weighing_needs_full_format_and_classifier():
+    with pytest.raises(ValueError, match="episode_format=full"):
+        WeightSortStrategyConfig(weigh_session_dir="x", weigh_by="policy", classifier_path="m.json").validate()
+    with pytest.raises(ValueError, match="classifier_path"):
+        WeightSortStrategyConfig(weigh_session_dir="x", weigh_by="policy", episode_format="full").validate()

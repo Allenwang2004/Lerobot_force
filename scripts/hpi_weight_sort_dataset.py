@@ -14,6 +14,10 @@ to the six joint positions (as the sim data and the rollout) and only the action
     python scripts/hpi_weight_sort_dataset.py flags --root ~/datasets/weight_sort_full \\
         --output ~/datasets/weight_sort_full_flags --repo_id <hf user>/weight_sort_full_flags
 
+    # B1 with one weighing stroke (strokes 2..n cut out; the arm is at the weigh pose at both cuts)
+    python scripts/hpi_weight_sort_dataset.py flags --keep_strokes 1 --root ~/datasets/weight_sort_full \\
+        --output ~/datasets/weight_sort_full_flags_1stroke --repo_id <hf user>/weight_sort_full_flags_1stroke
+
 Add ``--push`` to upload the result as a private dataset. The source is not modified; a summary
 ``<output>.json`` is written next to the output folder.
 """
@@ -56,6 +60,12 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repo_id", required=True, help="repo id of the new dataset")
     parser.add_argument("--push", action="store_true", help="upload as a private dataset")
+    parser.add_argument(
+        "--keep_strokes",
+        type=int,
+        default=None,
+        help="flags only: keep this many weighing strokes (e.g. 1), cut out the rest",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
@@ -70,7 +80,13 @@ def main() -> None:
     src = LeRobotDataset(args.source_repo_id, root=root)
     check_entries(src, entries)
 
-    outputs = split_outputs(entries) if args.kind == "split" else flag_outputs(entries, FULL_TASK)
+    if args.kind == "split" and args.keep_strokes is not None:
+        raise ValueError("--keep_strokes only applies to flags (split drops the weighing)")
+    outputs = (
+        split_outputs(entries)
+        if args.kind == "split"
+        else flag_outputs(entries, FULL_TASK, args.keep_strokes)
+    )
     out_dir = args.output.expanduser()
     # N1.7 takes the first 6 state values as the joint positions (relative actions) and the rollout
     # feeds the 6 positions, so the 124-value recorded state is reduced to them (the recording keeps
@@ -79,6 +95,7 @@ def main() -> None:
     written = write_derived_dataset(src, outputs, out_dir, args.repo_id, state_names=positions)
     summary = {
         "kind": args.kind,
+        "keep_strokes": args.keep_strokes,
         "source": str(root),
         "git_commit": _git_commit(),
         "episodes": written,

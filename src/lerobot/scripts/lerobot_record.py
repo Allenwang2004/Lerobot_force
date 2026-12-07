@@ -94,7 +94,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from pprint import pformat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -218,23 +218,25 @@ if TYPE_CHECKING:
 
 def _weigh_empty_reference(
     robot: Robot, teleop: Teleoperator, routine: "WeighRoutine", bottom: np.ndarray, cfg: "RecordConfig", events: dict
-) -> dict[str, float] | None:
+) -> dict[str, Any] | None:
     """Weigh the empty, closed gripper at the weigh pose (not recorded), then wait for the leader.
 
-    Returns the run means (``fz_up``, ``fz_slef_up``, ...), or None when recording was stopped.
+    Returns the stroke rows and run means (``weigh_means``, ``weigh_means_height``, see
+    ``weighing_summaries``), or None when recording was stopped.
     """
     from lerobot.robots.so_follower.leader_alignment import read_goal_positions, wait_for_leader_alignment
+    from lerobot.robots.so_follower.weight_sort_episode import weighing_summaries
 
     input("Empty reference: make sure the gripper holds nothing, then press Enter... ")
     routine.move_to(bottom, start=read_goal_positions(robot))
-    means = routine.run(bottom).means
-    logging.info("Empty reference: %s", {k: round(v, 4) for k, v in means.items()})
+    summary = weighing_summaries(routine.run(bottom).frames, routine.cfg)
+    logging.info("Empty reference: %s", {k: round(v, 4) for k, v in summary["weigh_means"].items()})
     print("Move the leader arm to match the follower (errors in deg, leader - follower):")
     if not wait_for_leader_alignment(
         robot, teleop, tol_deg=cfg.leader_align_tol_deg, should_abort=lambda: events["stop_recording"]
     ):
         return None
-    return means
+    return summary
 
 
 def _ask_mass(masses_g: list[float]) -> float:
@@ -785,7 +787,7 @@ def record(
                             break
                         append_episode_entry(dataset.root, {
                             "kind": "empty_reference", "session": session, "index": empty_count,
-                            "weigh_means": empty_reference, "weigh": asdict(weigh_cfg),
+                            **empty_reference, "weigh": asdict(weigh_cfg),
                         })
                         empty_count += 1
                         episodes_since_empty = 0

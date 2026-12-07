@@ -165,6 +165,21 @@ python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_ful
 python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_full --features fz_slef_up_s0 fz_up_s0
 ```
 
+**只秤 1 下的 B1（模型自己秤重，2026-12-08）**：錄法不變（照樣秤 3 下），事後剪成 1 下。
+
+```bash
+# 把第 2、3 下剪掉（兩個剪接點手臂都停在秤重姿勢，前後接得起來）
+python scripts/hpi_weight_sort_dataset.py flags --keep_strokes 1 --root ~/datasets/weight_sort_full \
+  --output ~/datasets/weight_sort_full_flags_1stroke --repo_id <hf 帳號>/weight_sort_full_flags_1stroke --push
+
+# 分類器改用「依夾爪高度切」的秤重段、只用第 1 下（部署時模型做的那一下也這樣切）
+python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_full \
+  --segmentation height --features fz_slef_up_s0 fz_slef_down_s0 fz_up_s0 fz_down_s0
+```
+
+- 先比較 `cv.json`：「3 下、依時間表切」（預設）和「1 下、依高度切」的正確率。1 下夠準，才值得訓練 1 下版的 B1。
+- 每條的 `weight_sort_episodes.jsonl` 同時存兩種切法（`strokes` / `strokes_height`）和每一下的起訖幀（`stroke_blocks`），所以同一份資料兩種都能算。
+
 - 影片會重新編碼，要一段時間。原始的 `weight_sort_full` 不會被改。
 - 分類器看 `cv.json`：`classifier_accuracy` 沒有比 `threshold_accuracy` 好，就不要用分類器（部署時不給 `--strategy.classifier_path`，用秤重 session 的門檻）。
 - 只有一個 session 時，交叉驗證會改成一次留一條（`scheme` 會寫），正確率會偏高；最好分兩天以上錄。

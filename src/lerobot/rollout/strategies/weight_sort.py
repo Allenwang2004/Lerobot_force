@@ -82,6 +82,13 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
     # Weigh with the gripper target the policy left (as in the full-episode recordings, where the
     # operator's grip is kept); False closes it to gripper_close_pos as in E033.
     keep_grip_while_weighing: bool = True
+    # Who weighs in the full format: "script" (the program takes over after the lift, as recorded)
+    # or "policy" (the policy moves to the weigh pose and makes one stroke itself, trained on
+    # ``hpi_weight_sort_dataset.py flags --keep_strokes 1``; the program only watches the TCP height,
+    # cuts the stroke by height and asks the classifier, which must use --segmentation height).
+    weigh_by: str = "script"
+    policy_weigh_timeout_s: float = 20.0  # from the arrival at the weigh pose to the end of the stroke
+    policy_episode_timeout_s: float = 90.0  # whole pick-weigh-place episode
 
     pick_task: str = "Pick up the object"
     place_left_task: str = "Place the object in the left bin"
@@ -151,6 +158,15 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
             raise ValueError("--strategy.episode_format must be split or full")
         if self.episode_format == "full" and (self.pick_source, self.place_source) != ("policy", "policy"):
             raise ValueError("--strategy.episode_format=full needs the policy for pick and place")
+        if self.weigh_by not in ("script", "policy"):
+            raise ValueError("--strategy.weigh_by must be script or policy")
+        if self.weigh_by == "policy":
+            if self.episode_format != "full":
+                raise ValueError("--strategy.weigh_by=policy needs --strategy.episode_format=full")
+            if not self.classifier_path:
+                raise ValueError(
+                    "--strategy.weigh_by=policy needs --strategy.classifier_path (segmentation height)"
+                )
         episodes = self.replay_episodes()
         if episodes and not self.replay_repo_id:
             raise ValueError("--strategy.replay_repo_id is required when a phase is replayed")
@@ -189,6 +205,7 @@ class WeightSortStrategy(BaseStrategy):
     TRIAL_FIELDS = [
         "trial", "wall_time", "label", "true_mass_g", "pick_ok", "pick_s", "weigh_attempts",
         "verdict", "z_score", "decided", "bin", "delta", "empty_ref_trial", "place_task", "pick_clip",
+        "policy_strokes",
     ]
 
     def setup(self, ctx: RolloutContext) -> None:
@@ -229,6 +246,11 @@ class WeightSortStrategy(BaseStrategy):
             from lerobot.robots.so_follower.weight_classifier import WeightClassifier
 
             self._classifier = WeightClassifier.load(cfg.classifier_path)
+            if cfg.weigh_by == "policy" and self._classifier.segmentation != "height":
+                raise ValueError(
+                    "--strategy.weigh_by=policy needs a classifier trained with --segmentation height "
+                    f"({cfg.classifier_path} uses {self._classifier.segmentation!r})"
+                )
         self._flags = None
         if cfg.episode_format == "full":
             from lerobot.robots.so_follower.weight_sort_episode import WeighFlagsObservationStep
@@ -251,6 +273,7 @@ class WeightSortStrategy(BaseStrategy):
             "git_commit": _git_commit(),
         }, indent=2, default=str))
         self._empty_means: dict[str, float] | None = None
+        self._empty_summary: dict[str, Any] | None = None  # weighing_summaries of the empty run
         self._empty_ref_trial = -1
         logger.info("Weight sorting: %d baseline runs from %s; output %s",
                     len(self._reference.baseline_deltas), cfg.weigh_session_dir, self._out)
@@ -395,8 +418,13 @@ class WeightSortStrategy(BaseStrategy):
         return self._routine.run(bottom)
 
     def _measure_empty(self, ctx: RolloutContext, trial: int) -> None:
+        from lerobot.robots.so_follower.weight_sort_episode import weighing_summaries
+
         input("Gripper must be EMPTY for the empty reference. Press Enter to measure it... ")
-        self._empty_means = self._weigh_once().means
+        result = self._weigh_once()
+        self._empty_means = result.means
+        if self._classifier is not None:  # the classifier may use the strokes cut by height
+            self._empty_summary = weighing_summaries(result.frames, self._routine.cfg)
         self._empty_ref_trial = trial
         logger.info("Empty reference: %s", {k: round(v, 3) for k, v in self._empty_means.items()})
         self.return_to_initial_position(ctx.hardware)
@@ -411,17 +439,15 @@ class WeightSortStrategy(BaseStrategy):
         keep_grip = self.config.keep_grip_while_weighing
         if self._classifier is not None:
             from lerobot.robots.so_follower.dynamics.weigh_routine import Verdict
-            from lerobot.robots.so_follower.weight_classifier import delta_features, weighing_values
+            from lerobot.robots.so_follower.weight_classifier import SEGMENTATION_KEYS
+            from lerobot.robots.so_follower.weight_sort_episode import weighing_summaries
 
             result = self._weigh_once(keep_grip)
-            x = delta_features(weighing_values(result.means, result.strokes), self._empty_means,
-                               self._classifier.feature_names)
-            p_heavy = float(self._classifier.probability(x)[0])
+            summary = weighing_summaries(result.frames, self._routine.cfg)
+            means_key, strokes_key = SEGMENTATION_KEYS[self._classifier.segmentation]
+            p_heavy = self._p_heavy(summary[means_key], summary[strokes_key])
             label = "HEAVIER" if p_heavy >= 0.5 else "LIGHTER"
-            logger.info("Classifier: P(heavy) = %.3f -> %s", p_heavy, label)
-            # z_score carries the log-odds so choose_bin and trials.csv keep working
-            log_odds = float(np.log(max(p_heavy, 1e-9) / max(1 - p_heavy, 1e-9)))
-            return Verdict(label, log_odds), p_heavy, 1
+            return Verdict(label, _log_odds(p_heavy)), p_heavy, 1
         mean_key = self._reference.feature_key.removeprefix("delta_")
         verdict, delta = None, float("nan")
         for attempt in range(1, self.config.max_weigh_attempts + 1):
@@ -433,6 +459,109 @@ class WeightSortStrategy(BaseStrategy):
             if verdict.label != "UNSURE":
                 return verdict, delta, attempt
         return verdict, delta, self.config.max_weigh_attempts
+
+    def _p_heavy(self, means: dict[str, float], strokes: list[dict[str, Any]]) -> float:
+        """Classifier P(heavy) for one weighing, referenced to the empty run cut the same way."""
+        from lerobot.robots.so_follower.weight_classifier import (
+            SEGMENTATION_KEYS,
+            delta_features,
+            weighing_values,
+        )
+
+        assert self._empty_summary is not None
+        empty = self._empty_summary[SEGMENTATION_KEYS[self._classifier.segmentation][0]]
+        x = delta_features(weighing_values(means, strokes), empty, self._classifier.feature_names)
+        p_heavy = float(self._classifier.probability(x)[0])
+        logger.info("Classifier: P(heavy) = %.3f", p_heavy)
+        return p_heavy
+
+    def _policy_weighed_episode(self, ctx: RolloutContext, timer: CycleTimer, row: dict[str, Any]) -> None:
+        """One B1 episode where the policy also weighs (one stroke); the program only watches.
+
+        The policy runs under ``full_task`` with (weighed, is_heavy) = (0, 0). After the grasp and
+        lift the torque-estimator pipeline is fed every tick; once the TCP has gone up and back down
+        at the weigh pose, the stroke is cut by height, classified, and the flags become
+        (1, is_heavy) for the rest of the episode (the place).
+        """
+        from lerobot.robots.so_follower.dynamics.weigh_routine import (
+            STROKE_JOINTS,
+            run_means,
+            tcp_jacobian_z,
+            vertical_force_from_joints,
+        )
+        from lerobot.robots.so_follower.weight_sort_episode import PolicyWeighMonitor
+
+        cfg = self.config
+        engine = self._require_engine()
+        robot = ctx.hardware.robot_wrapper
+        interpolator = self._require_interpolator()
+        monitor = PolicyWeighMonitor(
+            self._weigh_pose, ctx.runtime.cfg.fps, cfg.holding_min_gripper_current, cfg.grasp_hold_s,
+            cfg.lift_min_m, timeout_s=cfg.policy_weigh_timeout_s,
+        )
+        joints = [self._motors().index(j) for j in STROKE_JOINTS]
+        assert self._flags is not None
+        self._flags.set(weighed=False, is_heavy=False)
+        self.reset_control_state()
+        engine.set_task(cfg.full_task)
+        timer.restart()
+        engine.resume()
+        start = time.perf_counter()
+        phase, done_at = monitor.phase, None
+        try:
+            while not ctx.runtime.shutdown_event.is_set():
+                self._tick(timer, new_cycle=interpolator.needs_new_action())
+                elapsed = time.perf_counter() - start
+                if elapsed >= cfg.policy_episode_timeout_s:
+                    break
+                if done_at is not None and elapsed - done_at >= cfg.place_duration_s:
+                    break
+                obs = robot.get_observation()
+                obs_processed = self._process_observation_and_notify(ctx.processors, obs)
+                if self._handle_warmup(ctx.runtime.cfg.use_torch_compile, timer):
+                    continue
+                send_next_action(obs_processed, obs, ctx, interpolator, timer)
+                q = np.array([float(obs[f"{m}.pos"]) for m in self._motors()])
+                pos, jac = tcp_jacobian_z(q, self._pin_ctx)
+                forces = {}
+                if phase in ("approach", "weigh"):  # feed the estimator from the lift on
+                    est = self._weigh_pipeline(obs)
+                    tau = np.array([float(est[f"{j}.estimated/tau_ext"]) for j in STROKE_JOINTS])
+                    forces = {"fz": float(est["tcp/wrench/fz"]),
+                              "fz_slef": vertical_force_from_joints(tau, jac[2, joints])}
+                previous = phase
+                phase = monitor.update(elapsed, q, float(obs["gripper.current_raw"]), float(pos[2]), forces)
+                if previous == "pick" and phase == "approach":
+                    self._weigh_pipeline.reset()
+                    row.update(pick_ok=1, pick_s=round(elapsed, 2))
+                if phase == "failed":
+                    logger.warning(
+                        "No complete stroke within %.0f s at the weigh pose", cfg.policy_weigh_timeout_s
+                    )
+                    break
+                if phase == "done" and done_at is None:
+                    done_at = elapsed
+                    strokes = monitor.strokes(self._routine.cfg)
+                    p_heavy = self._p_heavy(run_means(strokes), strokes)
+                    decided = "HEAVIER" if p_heavy >= 0.5 else "LIGHTER"
+                    bin_name, decided = choose_bin(decided, _log_odds(p_heavy), cfg.heavy_bin)
+                    self._flags.set(weighed=True, is_heavy=decided == "HEAVIER")
+                    row.update(
+                        weigh_attempts=1,
+                        verdict=decided,
+                        z_score=round(_log_odds(p_heavy), 2),
+                        decided=decided,
+                        bin=bin_name,
+                        delta=round(p_heavy, 4),
+                        place_task=cfg.full_task,
+                        policy_strokes=len({r["stroke"] for r in strokes}),
+                    )
+                    logger.info("Policy stroke done: %s -> %s bin", decided, bin_name)
+                timer.wait()
+        finally:
+            engine.pause()
+            self.hold_control_state(ctx.hardware)
+        row.setdefault("pick_ok", 0)
 
     def _squeezing(self, ctx: RolloutContext) -> bool:
         obs = ctx.hardware.robot_wrapper.get_observation()
@@ -473,6 +602,12 @@ class WeightSortStrategy(BaseStrategy):
                 except ValueError:
                     row["true_mass_g"] = ""
 
+                if cfg.weigh_by == "policy":
+                    assert timer is not None
+                    self._policy_weighed_episode(ctx, timer, row)
+                    self._finish_trial(ctx, trials_csv, row)
+                    trial += 1
+                    continue
                 if self._flags is not None:
                     self._flags.set(weighed=False, is_heavy=False)
                 grasped, pick_s = self._pick(ctx, timer, trial)
@@ -493,15 +628,23 @@ class WeightSortStrategy(BaseStrategy):
                         self._flags.set(weighed=True, is_heavy=decided == "HEAVIER")
                     self._place(ctx, timer, bin_name)
 
-                self.return_to_initial_position(ctx.hardware)
-                new_file = not trials_csv.exists()
-                with open(trials_csv, "a", newline="") as f:
-                    writer = csv.DictWriter(f, fieldnames=self.TRIAL_FIELDS)
-                    if new_file:
-                        writer.writeheader()
-                    writer.writerow({k: row.get(k, "") for k in self.TRIAL_FIELDS})
+                self._finish_trial(ctx, trials_csv, row)
                 trial += 1
         finally:
             if timer is not None:
                 timer.log_run_summary()
             logger.info("Weight sorting ended after %d trials; results in %s", trial, trials_csv)
+
+    def _finish_trial(self, ctx: RolloutContext, trials_csv: Path, row: dict[str, Any]) -> None:
+        self.return_to_initial_position(ctx.hardware)
+        new_file = not trials_csv.exists()
+        with open(trials_csv, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=self.TRIAL_FIELDS)
+            if new_file:
+                writer.writeheader()
+            writer.writerow({k: row.get(k, "") for k in self.TRIAL_FIELDS})
+
+
+def _log_odds(p: float) -> float:
+    """log(p / (1 - p)); carried in the z_score column so choose_bin and trials.csv keep working."""
+    return float(np.log(max(p, 1e-9) / max(1 - p, 1e-9)))

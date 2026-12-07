@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +39,7 @@ class OutputEpisode:
     """One episode of the derived dataset: frames [start, end) of ``source_episode``.
 
     ``flags`` maps a source frame index to the (weighed, is_heavy) values appended to the state;
-    None keeps the state as it is.
+    None keeps the state as it is. Frames inside a ``drop`` range [start, end) are left out.
     """
 
     source_episode: int
@@ -47,6 +47,7 @@ class OutputEpisode:
     end: int
     task: str
     flags: Callable[[int], tuple[float, float]] | None = None
+    drop: list[tuple[int, int]] = field(default_factory=list)
 
 
 def episode_frames(dataset: LeRobotDataset, episode: int, key: str) -> Iterator[np.ndarray]:
@@ -80,17 +81,30 @@ def split_outputs(entries: list[dict[str, Any]]) -> list[OutputEpisode]:
     return out
 
 
-def flag_outputs(entries: list[dict[str, Any]], task: str) -> list[OutputEpisode]:
-    """Whole episodes with (weighed, is_heavy) = (0, 0) before the weighing ends, then (1, is_heavy)."""
+def flag_outputs(
+    entries: list[dict[str, Any]], task: str, keep_strokes: int | None = None
+) -> list[OutputEpisode]:
+    """Whole episodes with (weighed, is_heavy) = (0, 0) before the weighing ends, then (1, is_heavy).
+
+    ``keep_strokes`` (e.g. 1) cuts out the later weighing strokes (``stroke_blocks`` of the entry),
+    so the episode weighs only that many times; None keeps them all.
+    """
     out = []
     for i, entry in enumerate(entries):
+        drop: list[tuple[int, int]] = []
+        if keep_strokes is not None:
+            blocks = entry["stroke_blocks"]
+            if keep_strokes < 1 or keep_strokes > len(blocks):
+                raise ValueError(f"keep_strokes must be 1..{len(blocks)}")
+            if keep_strokes < len(blocks):
+                drop = [(blocks[keep_strokes][0], blocks[-1][1])]
         weigh_end = int(entry["segments"]["weigh"][1])
         heavy = float(bool(entry["is_heavy"]))
 
         def flags(frame: int, weigh_end: int = weigh_end, heavy: float = heavy) -> tuple[float, float]:
             return (1.0, heavy) if frame >= weigh_end else (0.0, 0.0)
 
-        out.append(OutputEpisode(i, 0, int(entry["length"]), task, flags))
+        out.append(OutputEpisode(i, 0, int(entry["length"]), task, flags, drop))
     return out
 
 
@@ -169,7 +183,7 @@ def write_derived_dataset(
         frames = zip(*(episode_frames(src, episode, key) for key in video_keys), strict=True)
         for frame_index, images in enumerate(frames):
             part = next((o for o in parts if o.start <= frame_index < o.end), None)
-            if part is None:
+            if part is None or any(a <= frame_index < b for a, b in part.drop):
                 continue
             row = columns[first + frame_index]
             frame = {key: np.asarray(row[key]) for key in other_keys}

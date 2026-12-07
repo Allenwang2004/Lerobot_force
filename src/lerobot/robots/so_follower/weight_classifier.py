@@ -50,6 +50,9 @@ class WeightClassifier:
     """Logistic regression on standardized delta features; ``predict`` gives is_heavy."""
 
     feature_names: tuple[str, ...] = DEFAULT_FEATURES
+    # How the strokes were cut: "schedule" (the program's up/down timetable) or "height" (TCP
+    # height; needed when the policy makes the stroke). The deployment must cut the same way.
+    segmentation: str = "schedule"
     l2: float = 1.0  # ridge penalty on the weights (not the bias), standardized units
     mean: list[float] = field(default_factory=list)
     scale: list[float] = field(default_factory=list)
@@ -107,15 +110,24 @@ def midpoint_threshold(values: np.ndarray, y: np.ndarray) -> float:
     return float((values[y].mean() + values[~y].mean()) / 2)
 
 
+SEGMENTATION_KEYS = {
+    "schedule": ("weigh_means", "strokes"),
+    "height": ("weigh_means_height", "strokes_height"),
+}
+
+
 def examples_from_entries(
-    entries: list[dict[str, Any]], names: tuple[str, ...]
+    entries: list[dict[str, Any]], names: tuple[str, ...], segmentation: str = "schedule"
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Delta features, labels and session ids from ``weight_sort_episodes.jsonl`` lines.
+
+    ``segmentation`` picks the stroke means cut by the schedule or by the TCP height.
 
     Returns:
         x (N, F) N, y (N,) bool is_heavy, groups (N,) session id of each episode.
     """
-    refs = {(e["session"], e["index"]): e["weigh_means"] for e in entries if e["kind"] == "empty_reference"}
+    means_key, strokes_key = SEGMENTATION_KEYS[segmentation]
+    refs = {(e["session"], e["index"]): e[means_key] for e in entries if e["kind"] == "empty_reference"}
     xs, ys, groups = [], [], []
     for e in entries:
         if e["kind"] != "episode":
@@ -125,14 +137,19 @@ def examples_from_entries(
             raise ValueError(
                 f"episode {e['episode_index']}: empty reference {e['empty_reference_index']} missing"
             )
-        xs.append(delta_features(weighing_values(e["weigh_means"], e.get("strokes")), ref, names))
+        xs.append(delta_features(weighing_values(e[means_key], e.get(strokes_key)), ref, names))
         ys.append(bool(e["is_heavy"]))
         groups.append(e["session"])
     return np.asarray(xs), np.asarray(ys), np.asarray(groups)
 
 
 def cross_validate(
-    x: np.ndarray, y: np.ndarray, groups: np.ndarray, names: tuple[str, ...], l2: float = 1.0
+    x: np.ndarray,
+    y: np.ndarray,
+    groups: np.ndarray,
+    names: tuple[str, ...],
+    l2: float = 1.0,
+    segmentation: str = "schedule",
 ) -> dict[str, Any]:
     """Hold out one session at a time; compare the classifier with the midpoint threshold.
 
@@ -152,7 +169,9 @@ def cross_validate(
         train = ~test
         if len(set(y[train].tolist())) < 2:
             continue
-        model = WeightClassifier(feature_names=names, l2=l2).fit(x[train], y[train])
+        model = WeightClassifier(feature_names=names, segmentation=segmentation, l2=l2).fit(
+            x[train], y[train]
+        )
         threshold = midpoint_threshold(x[train, baseline_col], y[train])
         rows.append(
             {
@@ -165,6 +184,7 @@ def cross_validate(
     n = sum(r["n"] for r in rows)
     return {
         "scheme": scheme,
+        "segmentation": segmentation,
         "baseline_feature": names[baseline_col],
         "folds": rows,
         "n": n,

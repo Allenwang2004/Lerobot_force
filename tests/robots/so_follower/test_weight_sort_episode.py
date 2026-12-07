@@ -8,11 +8,16 @@ from lerobot.robots.so_follower.dynamics.weigh_routine import WeighRoutineConfig
 from lerobot.robots.so_follower.leader_alignment import SO_MOTORS
 from lerobot.robots.so_follower.weight_sort_episode import (
     FLAG_NAMES,
+    FEATURES,
     FullEpisodeController,
+    PolicyWeighMonitor,
     WeighFlagsObservationStep,
     bin_for,
+    height_strokes,
     linear_joint_path,
+    stroke_blocks,
 )
+from lerobot.robots.so_follower.weight_sort_dataset import flag_outputs
 
 FPS = 30.0
 WEIGH = WeighRoutineConfig(warmup_s=0.1, n_strokes=1, hold_s=0.1, stroke_duration_s=0.2, edge_s=0.0, fps=FPS)
@@ -75,10 +80,12 @@ def test_full_episode_segments():
     assert 30.0 - lift[1] - 1.0 >= 8.0
 
     sent = []
+    arm = lift.copy()  # the follower reaches each scripted target by the next tick
     while ctl.phase in ("to_weigh", "weigh"):
-        step = tick(lift, lift)
+        step = tick(arm, lift)
         assert step.mode == "script"
         sent.append([step.action[f"{m}.pos"] for m in SO_MOTORS])
+        arm = np.asarray(sent[-1])
     sent = np.asarray(sent)
     bottom = POSE.copy()
     bottom[5] = lift[5]  # the operator's gripper command is kept
@@ -106,6 +113,14 @@ def test_full_episode_segments():
     assert seg["place"][0] == seg["weigh"][1] and seg["place"][1] == recorded
     assert {s["direction"] for s in entry["strokes"]} == {"up", "down"}
     assert np.isfinite(entry["weigh_means"]["fz_slef_up"])
+    # the scripted stroke is found again from the TCP height alone
+    assert {s["direction"] for s in entry["strokes_height"]} == {"up", "down"}
+    assert np.isfinite(entry["weigh_means_height"]["fz_slef_up"])
+    # stroke blocks: warm-up before, the final hold after
+    blocks = entry["stroke_blocks"]
+    n_hold = round(WEIGH.hold_s * FPS)
+    assert blocks[0][0] == seg["weigh"][0] + round(WEIGH.warmup_s * FPS)
+    assert blocks[-1][1] + n_hold == seg["weigh"][1]
 
 
 def test_episode_ending_before_place_is_incomplete():
@@ -130,3 +145,80 @@ def test_weigh_flags_step_appends_flags_last():
     assert list(obs["observation.state"][6:]) == [0.0, 0.0]
     step.set(weighed=True, is_heavy=True)
     assert list(step.observation(_values(POSE))["observation.state"][6:]) == [1.0, 1.0]
+
+
+def _stroke_profile(fps: float, rise_m: float = 0.1, move_s: float = 1.5, hold_s: float = 0.5):
+    """TCP height of hold, up, hold, down, hold at constant speed; (T,) m and the up/down masks."""
+    n_hold, n_move = round(hold_s * fps), round(move_s * fps)
+    up = np.linspace(0, rise_m, n_move + 1)[1:]
+    z = np.concatenate(
+        [np.zeros(n_hold), up, np.full(n_hold, rise_m), up[::-1] - rise_m / n_move, np.zeros(n_hold)]
+    )
+    phase = np.array(
+        ["hold"] * n_hold + ["up"] * n_move + ["hold"] * n_hold + ["down"] * n_move + ["hold"] * n_hold
+    )
+    return 0.2 + z, phase
+
+
+def test_height_strokes_cut_one_stroke_by_height():
+    z, phase = _stroke_profile(FPS)
+    forces = {
+        "fz": np.where(phase == "up", 1.0, np.where(phase == "down", -1.0, 0.0)),
+        "fz_slef": np.zeros(len(z)),
+    }
+    rows = height_strokes(z, forces, FPS, edge_s=0.25)
+    assert [(r["stroke"], r["direction"]) for r in rows] == [(0, "up"), (0, "down")]
+    assert rows[0]["fz"] == 1.0 and rows[1]["fz"] == -1.0  # only frames of the move itself
+    # the move itself minus the edge; the hold frame next to it may count (central differences)
+    assert abs(rows[0]["n_frames"] - (round(1.5 * FPS) - round(0.25 * FPS))) <= 1
+
+
+def test_keep_one_stroke_cuts_the_later_strokes():
+    cfg = WEIGH.__class__(warmup_s=0.1, n_strokes=3, hold_s=0.1, stroke_duration_s=0.2, edge_s=0.0, fps=FPS)
+    blocks = stroke_blocks(100, cfg)
+    assert blocks[0][0] == 103 and all(b[1] == c[0] for b, c in zip(blocks, blocks[1:], strict=False))
+    entry = {
+        "length": 400,
+        "segments": {"weigh": [100, blocks[-1][1] + 3]},
+        "is_heavy": True,
+        "stroke_blocks": blocks,
+    }
+    (out,) = flag_outputs([entry], "task", keep_strokes=1)
+    assert out.drop == [(blocks[1][0], blocks[2][1])]
+    assert flag_outputs([entry], "task")[0].drop == []
+
+
+def test_policy_weigh_monitor_sees_the_stroke():
+    pose = np.array([0.0, 10.0, 60.0, -40.0, 90.0, 30.0])
+    monitor = PolicyWeighMonitor(pose, FPS, grasp_hold_s=0.2, lift_min_m=0.05)
+    t = 0.0
+
+    def feed(q, current, z, fz=0.0):
+        nonlocal t
+        t += 1 / FPS
+        return monitor.update(t, q, current, z, {f: fz for f in FEATURES})
+
+    away = pose + np.array([30.0, 0, 0, 0, 0, 0])
+    for z in np.linspace(0.05, 0.15, 30):  # squeeze and lift 10 cm
+        feed(away, 20.0, z)
+    assert monitor.phase == "approach"
+    feed(away, 20.0, 0.2)
+    assert monitor.phase == "approach"  # not at the weigh pose yet
+    z, phase = _stroke_profile(FPS)
+    for zi, ph in zip(z, phase, strict=True):
+        feed(pose, 20.0, zi, fz=1.0 if ph == "up" else 0.0)
+    for _ in range(round(0.5 * FPS)):
+        feed(pose, 20.0, z[-1])
+    assert monitor.phase == "done"
+    rows = monitor.strokes(WEIGH.__class__(stroke_duration_s=1.5, edge_s=0.25, fps=FPS))
+    assert [r["direction"] for r in rows] == ["up", "down"] and rows[0]["fz"] == 1.0
+
+
+def test_policy_weigh_monitor_times_out_without_a_stroke():
+    pose = np.zeros(6)
+    monitor = PolicyWeighMonitor(pose, FPS, grasp_hold_s=0.0, lift_min_m=0.01, timeout_s=1.0)
+    monitor.update(0.0, pose, 20.0, 0.10, {})
+    monitor.update(0.1, pose, 20.0, 0.12, {})
+    for i in range(60):
+        monitor.update(0.2 + i / FPS, pose, 20.0, 0.12, {f: 0.0 for f in FEATURES})
+    assert monitor.phase == "failed"

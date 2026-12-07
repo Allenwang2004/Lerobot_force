@@ -79,3 +79,15 @@ def test_classifier_and_threshold_separate_and_round_trip(tmp_path):
 def test_single_session_falls_back_to_leave_one_out():
     x, y, groups = examples_from_entries(_entries(np.random.default_rng(2), sessions=1), NAMES)
     assert cross_validate(x, y, groups, NAMES)["scheme"].startswith("leave-one-episode-out")
+
+
+def test_height_segmentation_reads_the_height_cut_means():
+    entries = _entries(np.random.default_rng(2), sessions=2, per_session=4)
+    for e in entries:  # height-cut values: the schedule ones shifted by 1 N
+        e["weigh_means_height"] = {k: v + 1.0 for k, v in e["weigh_means"].items()}
+        e["strokes_height"] = e.get("strokes", [])
+    x_schedule, _, _ = examples_from_entries(entries, NAMES)
+    x_height, _, _ = examples_from_entries(entries, NAMES, "height")
+    np.testing.assert_allclose(x_height, x_schedule)  # both sides shift: the deltas are equal
+    model = WeightClassifier(feature_names=NAMES, segmentation="height")
+    assert model.segmentation == "height"

@@ -432,6 +432,21 @@ python scripts/hpi_sort_by_weight.py \
 - 判斷「夾起來了」：夾爪電流 > 10 持續 0.5 秒、夾爪比開始夾住時高 8 cm 以上（`--strategy.lift_min_m=0.08`），和錄資料時一樣。
 - 【未驗證】只用假的模型和手臂測過（`tests/robots/so_follower/test_weight_sorting.py`）。
 
+**模型自己秤 1 下（`--strategy.weigh_by=policy`，2026-12-08）**：用 `flags --keep_strokes 1` 的資料訓練的 B1，加：
+
+```bash
+  --strategy.episode_format=full --strategy.weigh_by=policy \
+  --strategy.classifier_path=outputs/weight_classifier/<時間>/model.json   # 必須是 --segmentation height 訓練的
+```
+
+- 整條 episode 都由模型控制，程式不接手：夾起來（同樣的 8 cm 規則）之後，程式開始餵力估計；手臂到秤重姿勢（5 個關節都在 5° 內）後，
+  看夾爪高度：上升 6 cm 以上、回到原高度 1.5 cm 內、靜止 0.3 秒，就算這一下做完。依高度切出往上、往下，丟給分類器，旗標改成 (1, 輕重)，
+  模型接著放置（`--strategy.place_duration_s` 秒）。
+- 到秤重姿勢後 `--strategy.policy_weigh_timeout_s`（20 秒）內沒有完整的一下 → 這次算失敗；整條上限 `--strategy.policy_episode_timeout_s`（90 秒）。
+- 空夾爪參考還是用程式做的秤重（開始時、每 10 次），也依高度切，跟錄資料時一樣。
+- trials.csv 多一欄 `policy_strokes`：程式看到模型做了幾下（應該是 1）。
+- 【未驗證】只用假的模型和手臂測過；模型會不會停在 1 下、往上往下的速度和高度跟錄的差多少，都要上機看。
+
 ### 10.1.2 比較 A 和 B1
 
 - 同一組擺設、同樣的盒子，兩個模型各跑一樣多次（建議各 24 次：12 輕、12 重，順序用同一張隨機表）。
