@@ -396,7 +396,7 @@ lerobot-rollout \
 3. 換成「Place the object in the left/right bin」，模型從秤重姿勢放置 15 秒
 4. 回起始姿勢，等下一個物品
 
-**開始前**（每天、每次開機都要）：用 `hpi_weigh_routine.py` 量一個新 session：`empty` 一次、`baseline` 5 次（輕的那個，例如 30 g）。只有兩個重量時，重的那個（例如 50 g）也要用 `--label heavy_ref` 量 ≥ 2 次（建議 5 次），分類才會用中間值門檻；只有 `baseline` 的話，輕的物品會落在 UNSURE、被重秤後依正負號隨機分邊。分類腳本會沿用這個 session 的秤重姿勢和動作參數，所以這個 session 要用 `--pose_file sim/weigh_pose_camup_orange_robot.json`（和整段錄製、模擬同一個姿勢，2026-12-08）；空手參考則在分類開始時和每 10 輪自動重量一次（會提示你確認夾爪是空的）。
+**開始前**（每天、每次開機都要）：用 `hpi_weigh_routine.py` 量一個新 session：`empty` 一次、`baseline` 5 次（輕的那個，例如 30 g）。只有兩個重量時，重的那個（例如 50 g）也要用 `--label heavy_ref` 量 ≥ 2 次（建議 5 次），分類才會用中間值門檻；只有 `baseline` 的話，輕的物品會落在 UNSURE、被重秤後依正負號隨機分邊。分類腳本會沿用這個 session 的秤重姿勢和動作參數，所以這個 session 要用 `--pose_file sim/weigh_pose_camup_orange_robot.json --n_strokes 2 --warmup_s 0.5`（和整段錄製同一個姿勢、同樣秤 2 下、開頭停 0.5 秒，2026-12-08；分類器也是用這個設定的資料訓練的）；空手參考則在分類開始時和每 10 輪自動重量一次（會提示你確認夾爪是空的）。
 
 ```bash
 python scripts/hpi_sort_by_weight.py \

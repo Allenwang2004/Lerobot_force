@@ -296,6 +296,12 @@ class WeightSortRecordConfig:
     min_gripper_current: float = 10.0
     grasp_hold_s: float = 0.5
     lift_min_m: float = 0.08
+    # Weighing motion (2026-12-08): 2 strokes (E033: 3) and 0.5 s still before the first one (E033:
+    # 2 s; the E033 readings were steady from the first 0.25 s). Stroke height, duration and holds
+    # stay E033's. The weighing session of the rollout must use the same (hpi_weigh_routine.py
+    # --n_strokes 2 --warmup_s 0.5).
+    n_strokes: int = 2
+    warmup_s: float = 0.5
     # Weigh the empty, closed gripper (not recorded) before the first episode and every N episodes
     empty_reference_every: int = 10
     # Boxes per stack: episode i is box (i mod n) + 1 of its stack. The place of boxes 1..n-1 must
@@ -755,7 +761,9 @@ def record(
 
             if not isinstance(teleop, Teleoperator):
                 raise ValueError("--weight_sort needs exactly one teleoperator (the leader arm)")
-            weigh_cfg = WeighRoutineConfig(fps=float(cfg.dataset.fps))
+            weigh_cfg = WeighRoutineConfig(
+                n_strokes=sort.n_strokes, warmup_s=sort.warmup_s, fps=float(cfg.dataset.fps)
+            )
             pin_ctx = build_pinocchio_context(cfg.robot.type)
             pose = load_pose_file(sort.pose_file, robot_id=cfg.robot.id)
             weigh_pose = np.array([pose[f"{m}.pos"] for m in SO_MOTORS], dtype=float)

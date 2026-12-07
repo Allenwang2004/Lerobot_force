@@ -166,7 +166,7 @@ def cmd_measure(args: argparse.Namespace) -> None:
 
     cfg = WeighRoutineConfig(stroke_height_m=args.stroke_height_m, stroke_duration_s=args.stroke_duration_s,
                              n_strokes=args.n_strokes, hold_s=args.hold_s, edge_s=args.edge_s,
-                             approach_speed_deg_s=args.approach_speed_deg_s)
+                             warmup_s=args.warmup_s, approach_speed_deg_s=args.approach_speed_deg_s)
     session_dir = Path(args.output_dir) / args.session
     run_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{args.label}"
     run_dir = session_dir / run_id
@@ -304,6 +304,7 @@ def main() -> None:
     sp.add_argument("--n_strokes", type=int, default=d.n_strokes)
     sp.add_argument("--hold_s", type=float, default=d.hold_s)
     sp.add_argument("--edge_s", type=float, default=d.edge_s)
+    sp.add_argument("--warmup_s", type=float, default=d.warmup_s, help="still at the weigh pose before the first stroke")
     sp.add_argument("--approach_speed_deg_s", type=float, default=d.approach_speed_deg_s)
     sp.set_defaults(func=cmd_measure)
 

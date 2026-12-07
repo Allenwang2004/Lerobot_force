@@ -61,7 +61,7 @@ lerobot-find-cameras opencv                                       # 確認 front
 | --- | --- | --- | --- |
 | 夾取 `pick` | 你用 leader 遙控 | 錄 | 夾爪夾住（電流 > 10），而且夾爪比**開始夾住那一刻**高 8 cm 以上，維持 0.5 秒 → 程式自動接手 |
 | 移到秤重姿勢 `to_weigh` | 程式（每秒 20°） | 錄 | 到秤重姿勢 |
-| 秤重 `weigh` | 程式（E033 的動作：靜止 2 秒、上下 3 次，共 14.5 秒） | 錄 | 做完 |
+| 秤重 `weigh` | 程式（靜止 0.5 秒、上下 2 下，每下 4 秒，最後停 0.5 秒，共 9 秒；每下的高度、速度和 E033 一樣） | 錄 | 做完 |
 | 對齊 | follower 停在秤重姿勢；你把 leader 擺到差距都在 3° 以內、leader 夾爪比較閉合，保持 1 秒 | **不錄** | 對齊 |
 | 放置 `place` | 你用 leader 遙控 | 錄 | 放好後把手臂移到**結束位置**（見下面），再按 → |
 
@@ -112,7 +112,7 @@ lerobot-record \
 **每一條**：
 1. 終端機問這顆盒子的重量（30 或 50），照隨機表輸入，並印出要放哪一區（重 → 右、輕 → 左）。
 2. 開始錄。用 leader 夾住最上面那顆、往上抬；抬到 8 cm 以上維持 0.5 秒，程式接手，終端機印出 `Lifted`。放開 leader。
-3. 程式移到秤重姿勢、秤重（約 20 秒）。
+3. 程式移到秤重姿勢、秤重（約 12 秒，含移過去）。
 4. 終端機顯示每個關節「leader − follower」的差距；把 leader 擺到都在 3° 以內，**leader 夾爪比 follower 更閉合**，保持 1 秒。這段不錄。
 5. 印出 `Aligned`：用 leader 把盒子放到該區、鬆開，移到結束位置（第 1–3 顆：下一顆的準備夾取位置；第 4 顆：休息姿勢），按 → 結束。
 6. 重置時間：同一堆的第 1–3 顆之後，盒堆和放置區不用動，**手臂也不要動**（停在準備位置，下一條從這裡開始）；
@@ -177,12 +177,11 @@ python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_ful
 python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_full --features fz_slef_up_s0 fz_up_s0
 ```
 
-**只秤 1 下的 B1（模型自己秤重，2026-12-08）**：錄法不變（照樣秤 3 下），事後剪成 1 下。
+**只秤 1 下的 B1（模型自己秤重，2026-12-08）**：錄的時候秤 2 下，事後剪成 1 下。
 
 ```bash
-# 把第 2、3 下剪掉（兩個剪接點手臂都停在秤重姿勢，前後接得起來）
-# 並把秤重前停的 2.5 秒縮成 1 秒（剪掉後段，手臂一直停在秤重姿勢）
-python scripts/hpi_weight_sort_dataset.py flags --keep_strokes 1 --pre_stroke_hold_s 1.0 --root ~/datasets/weight_sort_full \
+# 把第 2 下剪掉（剪接點手臂都停在秤重姿勢，前後接得起來）；秤重前本來就只停 1 秒（0.5 + 第一下前的 0.5），不用再剪
+python scripts/hpi_weight_sort_dataset.py flags --keep_strokes 1 --root ~/datasets/weight_sort_full \
   --output ~/datasets/weight_sort_full_flags_1stroke --repo_id <hf 帳號>/weight_sort_full_flags_1stroke --push
 
 # 分類器只用第 1 下。模型有輸出階段（部署時依模型的階段切往上、往下）：用預設的時間表切法
@@ -193,11 +192,11 @@ python scripts/hpi_train_weight_classifier.py --roots ~/datasets/weight_sort_ful
   --segmentation height --features fz_slef_up_s0 fz_slef_down_s0 fz_up_s0 fz_down_s0
 ```
 
-- 先比較 `cv.json`：「3 下、依時間表切」（預設）和「1 下、依高度切」的正確率。1 下夠準，才值得訓練 1 下版的 B1。
+- 先比較 `cv.json`：「2 下」（預設特徵）和「只用第 1 下」（`_s0`）的正確率。1 下夠準，才值得訓練 1 下版的 B1；不夠準就用 2 下版（`flags` 不加 `--keep_strokes`）。
 - **為什麼 state 有速度**：只秤 1 下時，手臂往上、往下會經過同樣的關節角度，模型只看一幀分不出方向；速度的正負號就是方向（E033 實機錄影：轉動時 96–97% 一致，停著時是 0）。
 - **為什麼 action 多 7 個階段**：模型自己輸出「現在在哪個階段」，部署時程式靠它知道秤重做到哪、哪幾幀是往上／往下（夾爪高度當安全檢查）。階段標籤由錄製時的段落和每一下的起訖幀算出來，`weighed` 變 1 的那一幀起就是 `place`。
 - **為什麼 `weighed` 在往下結束就變 1**：不然「剛到秤重姿勢、還沒秤」和「秤完回到底部」都是停在同一個姿勢、旗標都是 0，模型分不出下一步要往上還是去放。
-- 錄法不變（還是停 2.5 秒、秤 3 下），縮短和剪掉都在做資料集時處理；分類器用的力讀數不受影響。
+- 錄的時候秤 2 下、開頭停 0.5 秒（2026-12-08，從 E033 的 3 下、2 秒縮短：E033 的力讀數到姿勢後第一個 0.25 秒就穩定了）。剪成 1 下在做資料集時處理，分類器用的力讀數不受影響。`--pre_stroke_hold_s` 只在要再縮短開頭停的時間時才用。
 - 每條的 `weight_sort_episodes.jsonl` 同時存兩種切法（`strokes` / `strokes_height`）和每一下的起訖幀（`stroke_blocks`），所以同一份資料兩種都能算。
 
 - 影片會重新編碼，要一段時間。原始的 `weight_sort_full` 不會被改。
