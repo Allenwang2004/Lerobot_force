@@ -309,16 +309,20 @@ rsync -a /tmp/isaaclab3-cache/ isaac-weightsort-2:~/docker/isaaclab3-cache/
 4. 進度：`grep -E "trial|Wrote" ~/collect_*.log`。每個程式最後一行是 `Wrote ... (N episodes)`。
 
 **合併資料**：每個程式各寫一個資料集（`outputs/sim_weight_sort/<時間戳>/dataset`）。
-全部拿回 Mac（第 8 節）之後，用 repo 內的工具合併：
+全部拿回 Mac（第 8 節）之後，用 repo 內的工具合併。這個 repo 用 conda 的 `lerobot` 環境（`uv.toml` 設定 uv 不管理 venv），
+所以直接用 conda 環境裡的指令，不要用 `uv run`：
 
 ```bash
-uv run lerobot-aggregate-datasets \
-  --src_repo_ids="[local/weight_sort_sim, local/weight_sort_sim]" \
+conda activate lerobot
+lerobot-aggregate-datasets \
+  --src_repo_ids="[local/ws_a, local/ws_b]" \
   --src_roots="[outputs/sim_weight_sort/<時間戳1>/dataset, outputs/sim_weight_sort/<時間戳2>/dataset]" \
   --dst_repo_id=local/weight_sort_sim_all --dst_root=outputs/sim_weight_sort_all
 ```
 
-【未驗證】這個合併指令還沒實際跑過；`src_repo_ids` 和 `src_roots` 的個數要一樣。
+- `src_repo_ids` 和 `src_roots` 的個數要一樣，名稱隨便取但不能重複。`dst_root` 要是還不存在的資料夾。
+- 2026-12-07 實測：兩個資料集（23 + 24 段）合併成 47 段、24977 幀，episode 編號重新連續排好，可以用 `LeRobotDataset` 讀。
+- 出現 `Could not load libtorchcodec` 的長警告不影響，會自動改用 pyav 解碼。
 
 **模擬裡的簡化（寫在每次的 `generation.json`）**
 
@@ -345,17 +349,20 @@ python3 -m json.tool $RUN/generation.json | less
 
 ## 8. 把資料拿回 Mac
 
-容器是用 root 跑的，所以輸出檔案的擁有者是 root。這不影響複製（檔案權限是可讀的）。
-要在機器上刪除或修改這些檔案時，才需要 `sudo`。
+容器是用 root 跑的，所以輸出檔案的擁有者是 root，而且影片檔（`*.mp4`）只有 root 能讀。
+一般的 `rsync` 會漏掉影片（`Permission denied`），要加 `--rsync-path="sudo rsync"`，讓機器那一端用 sudo 讀。
 
 在 **Mac** 上執行：
 
 ```bash
 # 整個輸出資料夾（rsync 可以續傳，只傳新的）
-rsync -av isaac-weightsort:~/Lerobot_force/outputs/sim_weight_sort/ outputs/sim_weight_sort/
+rsync -av --rsync-path="sudo rsync" isaac-weightsort:~/Lerobot_force/outputs/sim_weight_sort/ outputs/sim_weight_sort/
 
 # 或只拿一次執行
-brev copy isaac-weightsort:/home/shadeform/Lerobot_force/outputs/sim_weight_sort/<時間戳> outputs/sim_weight_sort/
+rsync -av --rsync-path="sudo rsync" isaac-weightsort:~/Lerobot_force/outputs/sim_weight_sort/<時間戳> outputs/sim_weight_sort/
+
+# 確認影片有拿到（每支程式 front、wrist 各一個 file-000.mp4，約 100 MB 和 40 MB）
+ls -la outputs/sim_weight_sort/<時間戳>/dataset/videos/*/chunk-000/
 
 # 打開影片（front 和 wrist 都看）
 open outputs/sim_weight_sort/<時間戳>/dataset/videos/observation.images.front/chunk-000/*.mp4

@@ -126,7 +126,10 @@ LIFT_MIN_M = 0.03
 
 def git_commit() -> str:
     try:
-        return subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True).strip()
+        # safe.directory: in the container git runs as root on a repo owned by the host user and
+        # otherwise refuses ("dubious ownership"), which recorded "unknown".
+        command = ["git", "-c", f"safe.directory={REPO_ROOT}", "-C", str(REPO_ROOT), "rev-parse", "HEAD"]
+        return subprocess.check_output(command, text=True).strip()
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
 
