@@ -110,9 +110,21 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
     pick_episodes: list[int] = field(default_factory=list)
     place_left_episode: int = -1
     place_right_episode: int = -1
+    # Per bin, one place clip per box already in it, e.g. '[L1,L2]': the first box sorted left
+    # replays L1, the second L2 (stacked on the first). A bin whose list is used up stops the run.
+    # Use instead of place_left_episode / place_right_episode.
+    place_left_episodes: list[int] = field(default_factory=list)
+    place_right_episodes: list[int] = field(default_factory=list)
     replay_approach_speed_deg_s: float = 20.0  # move to the clip's first frame at this speed
 
     n_trials: int = 0  # 0 = until "q" at the prompt
+    # No keyboard prompts: the empty reference is weighed without waiting for Enter (the gripper is
+    # empty at the start and after every place) and the trials run back to back. Needs a definite
+    # end: --strategy.pick_episodes (replayed picks) or --strategy.n_trials. Ctrl+C still stops.
+    auto: bool = False
+    # Optional true mass (g) of each trial in order, e.g. the stack top to bottom: written to
+    # trials.csv so the verdicts can be scored without typing the mass at the prompt.
+    true_masses_g: list[float] = field(default_factory=list)
     output_dir: str = "outputs/weight_sort"
 
     @property
@@ -123,9 +135,18 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
         """Clip replayed by the pick phase of ``trial``: ``pick`` or ``pick_<trial>`` (pick_episodes)."""
         return f"pick_{trial}" if self.pick_episodes else "pick"
 
+    def place_episodes(self, bin_name: str) -> list[int]:
+        return self.place_left_episodes if bin_name == "left" else self.place_right_episodes
+
+    def place_clip_name(self, bin_name: str, n_in_bin: int) -> str:
+        """Clip replayed to put a box into ``bin_name`` that already holds ``n_in_bin`` boxes:
+        ``place_<bin>`` or, with a per-bin list, ``place_<bin>_<n_in_bin>``."""
+        return f"place_{bin_name}_{n_in_bin}" if self.place_episodes(bin_name) else f"place_{bin_name}"
+
     def replay_episodes(self) -> dict[str, int]:
         """Episode index per replayed clip: ``pick`` (or ``pick_0``, ``pick_1``, ... with
-        ``pick_episodes``), ``place_left``, ``place_right``."""
+        ``pick_episodes``), ``place_left`` / ``place_right`` (or ``place_left_0``, ... with the
+        per-bin lists)."""
         episodes = {}
         if self.pick_source == "replay":
             if self.pick_episodes:
@@ -133,8 +154,12 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
             else:
                 episodes["pick"] = self.pick_episode
         if self.place_source == "replay":
-            episodes["place_left"] = self.place_left_episode
-            episodes["place_right"] = self.place_right_episode
+            for bin_name in BINS:
+                listed = self.place_episodes(bin_name)
+                if listed:
+                    episodes.update({f"place_{bin_name}_{i}": e for i, e in enumerate(listed)})
+                else:
+                    episodes[f"place_{bin_name}"] = getattr(self, f"place_{bin_name}_episode")
         return episodes
 
     def validate(self) -> None:
@@ -155,10 +180,28 @@ class WeightSortStrategyConfig(RolloutStrategyConfig):
                 raise ValueError("Set either --strategy.pick_episode or --strategy.pick_episodes, not both")
             if any(e < 0 for e in self.pick_episodes):
                 raise ValueError(f"--strategy.pick_episodes must be episode indices >= 0, got {self.pick_episodes}")
+        for bin_name in BINS:
+            listed = self.place_episodes(bin_name)
+            if not listed:
+                continue
+            flag = f"--strategy.place_{bin_name}_episodes"
+            if self.place_source != "replay":
+                raise ValueError(f"{flag} needs --strategy.place_source=replay")
+            if getattr(self, f"place_{bin_name}_episode") >= 0:
+                raise ValueError(f"Set either --strategy.place_{bin_name}_episode or {flag}, not both")
+            if any(e < 0 for e in listed):
+                raise ValueError(f"{flag} must be episode indices >= 0, got {listed}")
         if self.episode_format not in ("split", "full"):
             raise ValueError("--strategy.episode_format must be split or full")
         if self.episode_format == "full" and (self.pick_source, self.place_source) != ("policy", "policy"):
             raise ValueError("--strategy.episode_format=full needs the policy for pick and place")
+        if self.auto and not (self.n_trials > 0 or (self.pick_source == "replay" and self.pick_episodes)):
+            raise ValueError(
+                "--strategy.auto=true needs a definite end: --strategy.pick_episodes (replayed picks) "
+                "or --strategy.n_trials"
+            )
+        if any(m <= 0 for m in self.true_masses_g):
+            raise ValueError(f"--strategy.true_masses_g must be masses in g > 0, got {self.true_masses_g}")
         if self.weigh_by not in ("script", "policy"):
             raise ValueError("--strategy.weigh_by must be script or policy")
         if self.weigh_by == "policy":
@@ -206,7 +249,7 @@ class WeightSortStrategy(BaseStrategy):
 
     TRIAL_FIELDS = [
         "trial", "wall_time", "label", "true_mass_g", "pick_ok", "pick_s", "weigh_attempts",
-        "verdict", "z_score", "decided", "bin", "delta", "empty_ref_trial", "place_task", "pick_clip",
+        "verdict", "z_score", "decided", "bin", "delta", "empty_ref_trial", "place_task", "pick_clip", "place_clip",
         "policy_strokes", "done_by", "cut_by", "policy_stages",
     ]
 
@@ -320,7 +363,8 @@ class WeightSortStrategy(BaseStrategy):
         clips = {}
         for name, episode in cfg.replay_episodes().items():
             clip = load_replay_clip(cfg.replay_repo_id, cfg.replay_root, episode)
-            phase = "pick" if name.startswith("pick") else name  # pick_0, pick_1, ... are pick clips
+            # pick_0, pick_1, ... are pick clips; place_left_0, place_left_1, ... are left place clips
+            phase = next(p for p in ("pick", "place_left", "place_right") if name.startswith(p))
             if expected[phase] not in clip.task:
                 raise ValueError(f"{clip.source} has task {clip.task!r}, expected {expected[phase]!r} for {name}")
             clips[name] = clip
@@ -401,18 +445,40 @@ class WeightSortStrategy(BaseStrategy):
         start = time.perf_counter()
         z0 = self._tcp_z(robot.get_observation())
         self._play(ctx, cfg.pick_clip_name(trial))
-        obs = robot.get_observation()
-        lifted = self._tcp_z(obs) - z0 >= cfg.lift_min_m
-        squeezing = float(obs["gripper.current_raw"]) > cfg.holding_min_gripper_current
+        # Judge over ~0.3 s, not one reading: the current of a gripper holding a box dips to 0 now and
+        # then (recorded picks: 0.0 within the last second while holding), which failed good picks.
+        from lerobot.utils.robot_utils import precise_sleep
+
+        currents, heights = [], []
+        for _ in range(9):
+            obs = robot.get_observation()
+            currents.append(float(obs["gripper.current_raw"]))
+            heights.append(self._tcp_z(obs) - z0)
+            precise_sleep(1 / 30)
+        current, lift = float(np.median(currents)), float(np.median(heights))
+        lifted = lift >= cfg.lift_min_m
+        squeezing = current > cfg.holding_min_gripper_current
+        logger.info("Replayed pick: gripper current %.1f (need > %g)%s, lift %.1f cm (need %.1f)%s",
+                    current, cfg.holding_min_gripper_current, "" if squeezing else " FAIL",
+                    lift * 100, cfg.lift_min_m * 100, "" if lifted else " FAIL")
         return lifted and squeezing, time.perf_counter() - start
 
-    def _place(self, ctx: RolloutContext, timer: CycleTimer | None, bin_name: str) -> None:
+    def _place(self, ctx: RolloutContext, timer: CycleTimer | None, bin_name: str) -> str:
+        """Place phase; returns the replayed clip's source ("" for the policy)."""
         cfg = self.config
         if cfg.place_source == "policy":
             assert timer is not None
             self._run_policy(ctx, timer, self._place_task(bin_name), cfg.place_duration_s, detect_grasp=False)
-        else:
-            self._play(ctx, f"place_{bin_name}")
+            return ""
+        name = cfg.place_clip_name(bin_name, self._placed[bin_name])
+        self._play(ctx, name)
+        self._placed[bin_name] += 1
+        return self._clips[name].source
+
+    def _bin_full(self, bin_name: str) -> bool:
+        """True when the bin's per-bin place list is used up (no clip for one more box)."""
+        listed = self.config.place_episodes(bin_name)
+        return self.config.place_source == "replay" and bool(listed) and self._placed[bin_name] >= len(listed)
 
     def _place_task(self, bin_name: str) -> str:
         cfg = self.config
@@ -421,6 +487,11 @@ class WeightSortStrategy(BaseStrategy):
         return cfg.place_left_task if bin_name == "left" else cfg.place_right_task
 
     # ------------------------------------------------------------------ program phases
+
+    def set_weigh_observer(self, observer: Any) -> None:
+        """Call ``observer`` with every estimator-processed observation of the weighings (after
+        setup()), e.g. to show the forces in Rerun."""
+        self._routine.observer = observer
 
     def _weigh_once(self, keep_grip: bool = False) -> Any:
         """Move to the weigh pose and weigh; returns the ``WeighRunResult``.
@@ -437,14 +508,55 @@ class WeightSortStrategy(BaseStrategy):
         bottom = self._weigh_pose.copy()
         if keep_grip:
             bottom[5] = float(start["gripper.pos"])
-        self._routine.move_to(bottom, start=start, gripper_immediate=True)
+        self._routine.approach(bottom, start=start, gripper_immediate=True)  # elbow from above
         return self._routine.run(bottom)
+
+    def _save_weighing(self, kind: str, result: Any) -> None:
+        """Keep one weighing for diagnosis: a row in ``weighings.csv`` (stroke means, gripper current,
+        TCP height) and its per-frame / per-stroke CSVs under ``weighings/<n>_trial<t>_<kind>/``."""
+        n = getattr(self, "_n_weighings", 0)
+        self._n_weighings = n + 1
+        trial = getattr(self, "_trial", -1)
+        name = f"{n:03d}_trial{trial}_{kind}"
+        frames = {k: np.asarray(v) for k, v in getattr(result, "frames", {}).items()}
+        strokes = list(getattr(result, "strokes", []))
+        if frames or strokes:
+            run_dir = self._out / "weighings" / name
+            run_dir.mkdir(parents=True, exist_ok=True)
+            if frames:
+                with open(run_dir / "frames.csv", "w", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(list(frames))
+                    writer.writerows(zip(*[frames[k].tolist() for k in frames], strict=True))
+            if strokes:
+                with open(run_dir / "strokes.csv", "w", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=list(strokes[0]))
+                    writer.writeheader()
+                    writer.writerows(strokes)
+
+        def frame_mean(key: str) -> float | str:
+            return round(float(np.mean(frames[key])), 3) if key in frames and len(frames[key]) else ""
+
+        row = {"weighing": name, "trial": trial, "kind": kind,
+               **{k: round(float(v), 4) for k, v in result.means.items()},
+               "gripper_current_mean": frame_mean("gripper_current_raw"), "tcp_z_mean": frame_mean("tcp_z")}
+        path = self._out / "weighings.csv"
+        new_file = not path.exists()
+        with open(path, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row))
+            if new_file:
+                writer.writeheader()
+            writer.writerow(row)
 
     def _measure_empty(self, ctx: RolloutContext, trial: int) -> None:
         from lerobot.robots.so_follower.weight_sort_episode import weighing_summaries
 
-        input("Gripper must be EMPTY for the empty reference. Press Enter to measure it... ")
+        if self.config.auto:
+            logger.info("Weighing the empty gripper for the empty reference (auto mode, no prompt)")
+        else:
+            input("Gripper must be EMPTY for the empty reference. Press Enter to measure it... ")
         result = self._weigh_once()
+        self._save_weighing("empty", result)
         self._empty_means = result.means
         if self._classifier is not None:  # the classifier may use the strokes cut by height
             self._empty_summary = weighing_summaries(result.frames, self._routine.cfg)
@@ -474,7 +586,9 @@ class WeightSortStrategy(BaseStrategy):
         mean_key = self._reference.feature_key.removeprefix("delta_")
         verdict, delta = None, float("nan")
         for attempt in range(1, self.config.max_weigh_attempts + 1):
-            means = self._weigh_once(keep_grip).means
+            result = self._weigh_once(keep_grip)
+            self._save_weighing("object", result)
+            means = result.means
             delta = means[mean_key] - self._empty_means[mean_key]
             verdict = self._reference.classify(delta, self.config.n_sigma)
             logger.info("Weighing %d: %s %+.3f N -> %s (%+.1f sd)", attempt, mean_key, delta, verdict.label,
@@ -611,8 +725,18 @@ class WeightSortStrategy(BaseStrategy):
             row["policy_stages"] = " ".join(stages_seen)
 
     def _squeezing(self, ctx: RolloutContext) -> bool:
-        obs = ctx.hardware.robot_wrapper.get_observation()
-        return float(obs["gripper.current_raw"]) > self.config.holding_min_gripper_current
+        """Still holding the object: median gripper current over ~0.3 s (single readings dip to 0)."""
+        from lerobot.utils.robot_utils import precise_sleep
+
+        currents = []
+        for _ in range(9):
+            currents.append(float(ctx.hardware.robot_wrapper.get_observation()["gripper.current_raw"]))
+            precise_sleep(1 / 30)
+        current = float(np.median(currents))
+        if current <= self.config.holding_min_gripper_current:
+            logger.info("Grip check before weighing: gripper current %.1f (need > %g)", current,
+                        self.config.holding_min_gripper_current)
+        return current > self.config.holding_min_gripper_current
 
     # ------------------------------------------------------------------ main loop
 
@@ -624,10 +748,12 @@ class WeightSortStrategy(BaseStrategy):
                                report=ctx.runtime.cadence_report)
         trials_csv = self._out / "trials.csv"
         trial = 0
+        self._placed = dict.fromkeys(BINS, 0)  # boxes put into each bin during this run
         try:
             while not ctx.runtime.shutdown_event.is_set():
                 if cfg.n_trials and trial >= cfg.n_trials:
                     break
+                self._trial = trial  # labels the weighings saved during this trial
                 n_picks = len(cfg.pick_episodes) if cfg.pick_source == "replay" else 0
                 if n_picks and trial >= n_picks:
                     logger.info("All %d pick episodes used (%s); stopping", n_picks, cfg.pick_episodes)
@@ -637,10 +763,18 @@ class WeightSortStrategy(BaseStrategy):
                 pick_clip = self._clips[cfg.pick_clip_name(trial)].source if cfg.pick_source == "replay" else ""
                 where = (f"pick {trial + 1}/{n_picks} replays {pick_clip}" if n_picks
                          else "Put ONE object on the table")
-                answer = input(f"[trial {trial}] {where}. Enter its label or mass in g "
-                               "(optional), Enter to start, q to quit: ").strip()
-                if answer.lower() == "q":
-                    break
+                listed_mass = cfg.true_masses_g[trial] if trial < len(cfg.true_masses_g) else None
+                if cfg.auto:
+                    answer = f"{listed_mass:g}" if listed_mass is not None else ""
+                    logger.info("[trial %d] %s%s", trial, where,
+                                f" (true mass {answer} g)" if answer else "")
+                else:
+                    answer = input(f"[trial {trial}] {where}. Enter its label or mass in g "
+                                   "(optional), Enter to start, q to quit: ").strip()
+                    if answer.lower() == "q":
+                        break
+                    if not answer and listed_mass is not None:
+                        answer = f"{listed_mass:g}"
                 row: dict[str, Any] = {"trial": trial, "wall_time": datetime.now().isoformat(timespec="seconds"),
                                        "label": answer, "empty_ref_trial": self._empty_ref_trial,
                                        "pick_clip": pick_clip}
@@ -673,7 +807,13 @@ class WeightSortStrategy(BaseStrategy):
                     logger.info("Trial %d: %s -> %s bin", trial, decided, bin_name)
                     if self._flags is not None:
                         self._flags.set(weighed=True, is_heavy=decided == "HEAVIER")
-                    self._place(ctx, timer, bin_name)
+                    if self._bin_full(bin_name):
+                        logger.error("The %s bin already holds %d boxes (no place clip for another); stopping. "
+                                     "Take the held box out by hand.", bin_name, self._placed[bin_name])
+                        row["place_clip"] = "bin full"
+                        self._finish_trial(ctx, trials_csv, row)
+                        break
+                    row["place_clip"] = self._place(ctx, timer, bin_name)
 
                 self._finish_trial(ctx, trials_csv, row)
                 trial += 1

@@ -87,6 +87,20 @@ def test_classify_against_baseline():
         classify_against_baseline(3.0, [3.0])
 
 
+def test_approach_waypoints_bring_the_elbow_from_above():
+    from lerobot.robots.so_follower.dynamics.weigh_routine import approach_waypoints
+
+    target = np.array([-38.0, -2.0, 63.0, -44.0, -90.0, 0.0])
+    from_below = np.array([-9.0, -24.0, 42.0, -10.0, -98.0, 35.0])  # after a pick and lift (plan B)
+    legs = approach_waypoints(from_below, target, 8.0)
+    assert len(legs) == 2
+    assert legs[0][2] == pytest.approx(71.0) and np.allclose(np.delete(legs[0], 2), np.delete(target, 2))
+    assert np.allclose(legs[1], target)
+    from_home = np.array([-4.0, -4.0, 96.0, -80.0, -97.0, 35.0])  # the reference sessions' arrival
+    assert len(approach_waypoints(from_home, target, 8.0)) == 1
+    assert len(approach_waypoints(from_below, target, 0.0)) == 1  # disabled
+
+
 def test_classify_two_references_sorts_at_the_midpoint():
     light, heavy = [0.9, 1.0, 1.1], [1.9, 2.0, 2.1]  # means 1.0 / 2.0, pooled sd 0.1, threshold 1.5
     # A reading at the light mean is UNSURE against one baseline but LIGHTER between two references.

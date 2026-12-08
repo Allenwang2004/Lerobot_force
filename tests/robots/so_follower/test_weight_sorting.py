@@ -153,6 +153,23 @@ def test_grasp_detector_needs_squeeze_lift_and_time():
         GraspDetector(10.0, 0.5, 0.08).update(0.0, 20.0, 0.2)
 
 
+def test_grasp_detector_status_says_what_is_missing():
+    det = GraspDetector(min_current=10.0, hold_s=0.5, lift_min_m=0.08)
+    det.reset()
+    assert "waiting" in det.status()
+    det.update(0.0, 6.2, 0.10)
+    s = det.status()
+    assert "6.2" in s and "close the leader gripper more" in s and "lift since grasp" not in s
+    det.update(0.1, 20.0, 0.10)  # squeeze starts here
+    det.update(0.2, 20.0, 0.131)
+    s = det.status()
+    assert "20.0" in s and "3.1 cm" in s and "need 8.0" in s and "lift higher" in s
+    det.update(0.3, 20.0, 0.19)
+    det.update(0.5, 20.0, 0.19)
+    s = det.status()
+    assert "holding 0.2/0.5 s" in s and "keep still" in s
+
+
 def test_choose_bin():
     assert choose_bin("HEAVIER", 3.0, "left") == ("left", "HEAVIER")
     assert choose_bin("LIGHTER", -3.0, "left") == ("right", "LIGHTER")
@@ -578,6 +595,141 @@ def test_weight_sort_stack_replays_one_pick_clip_per_level_then_stops(monkeypatc
     assert all(r["pick_ok"] == "1" for r in rows)
 
 
+def _run_replay_stack(monkeypatch, tmp_path, readings, allow_input=True, robot_cls=None, **cfg_kwargs):
+    """Replay-only weight sort over len(readings) - 1 boxes (first reading = empty reference).
+
+    ``allow_input=False`` fails on any keyboard prompt. Returns (clips played, trials.csv rows)."""
+    from threading import Event
+    from types import SimpleNamespace
+
+    import lerobot.robots.so_follower.leader_alignment as la
+    import lerobot.rollout.strategies.weight_sort as ws
+    from lerobot.robots.so_follower.dynamics.offline_recompute import build_pinocchio_context
+    from lerobot.robots.so_follower.dynamics.weigh_routine import WeighReference, WeighRoutineConfig
+    from lerobot.robots.so_follower.trajectory_replay import ReplayClip
+
+    robot = (robot_cls or _ArmWithGripperCurrent)(_pos({**POSE, "gripper": 60.0}))
+    monkeypatch.setattr(la, "read_goal_positions", lambda r: dict(r.q))
+    answers = iter([""] * 20)
+
+    def fake_input(*args):
+        if not allow_input:
+            raise AssertionError(f"unexpected prompt: {args}")
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    cfg = ws.WeightSortStrategyConfig(weigh_session_dir="unused", output_dir=str(tmp_path), heavy_bin="right",
+                                      pick_source="replay", place_source="replay", replay_repo_id="u/d",
+                                      **cfg_kwargs)
+    cfg.validate()
+    strategy = ws.WeightSortStrategy(cfg)
+    lift = _clip(30, cfg.pick_task, shoulder_lift=-1.0, gripper=-1.0)
+    strategy._clips = {name: ReplayClip(lift.actions, 30.0, cfg.pick_task, f"src {name}")
+                       for name in cfg.replay_episodes() if name.startswith("pick")}
+    for name in cfg.replay_episodes():
+        if name.startswith("place"):
+            task = cfg.place_left_task if name.startswith("place_left") else cfg.place_right_task
+            strategy._clips[name] = ReplayClip(_clip(3, task, gripper=10.0).actions, 30.0, task, f"src {name}")
+    strategy._reference = WeighReference([0.9, 1.0, 1.1], WeighRoutineConfig(), "pose.json", "delta_fz_slef_up",
+                                         "s", heavy_deltas=[1.9, 2.0, 2.1])
+    strategy._pin_ctx = build_pinocchio_context("so101_follower")
+    strategy._empty_means, strategy._empty_ref_trial = None, -1
+    strategy._out = tmp_path
+    it = iter([{"fz_slef_up": v} for v in readings])
+    monkeypatch.setattr(strategy, "_weigh_once", lambda keep_grip=False: SimpleNamespace(means=next(it), strokes=[]))
+    monkeypatch.setattr(strategy, "return_to_initial_position", lambda hw: True)
+    played = []
+    original_play = strategy._play
+    monkeypatch.setattr(strategy, "_play", lambda ctx, name: played.append(name) or original_play(ctx, name))
+
+    strategy.run(SimpleNamespace(runtime=SimpleNamespace(shutdown_event=Event()),
+                                 hardware=SimpleNamespace(robot_wrapper=robot)))
+    with open(tmp_path / "trials.csv", newline="") as f:
+        return played, list(csv.DictReader(f))
+
+
+def test_weight_sort_places_stack_up_per_bin(monkeypatch, tmp_path):
+    """Plan B: 4 pick clips (stack levels) and per-bin place clips L1, L2 / R1, R2. The n-th box
+    sorted into a bin replays that bin's n-th place clip."""
+    played, rows = _run_replay_stack(
+        monkeypatch, tmp_path, readings=(0.0, 1.0, 2.0, 2.0, 1.0),  # empty, light, heavy, heavy, light
+        pick_episodes=[0, 1, 2, 3], place_left_episodes=[4, 5], place_right_episodes=[6, 7],
+    )
+    assert played == ["pick_0", "place_left_0", "pick_1", "place_right_0",
+                      "pick_2", "place_right_1", "pick_3", "place_left_1"]
+    assert [r["bin"] for r in rows] == ["left", "right", "right", "left"]
+    assert [r["place_clip"] for r in rows] == ["src place_left_0", "src place_right_0",
+                                               "src place_right_1", "src place_left_1"]
+
+
+def test_weight_sort_stops_when_a_bin_has_no_place_clip_left(monkeypatch, tmp_path):
+    """A third light box (e.g. a misclassification) has no place clip in the left list: the run
+    stops before placing instead of replaying a clip that would hit the boxes already there."""
+    played, rows = _run_replay_stack(
+        monkeypatch, tmp_path, readings=(0.0, 1.0, 1.0, 1.0),
+        pick_episodes=[0, 1, 2], place_left_episodes=[4, 5], place_right_episodes=[6, 7],
+    )
+    assert played == ["pick_0", "place_left_0", "pick_1", "place_left_1", "pick_2"]
+    assert [r["place_clip"] for r in rows] == ["src place_left_0", "src place_left_1", "bin full"]
+
+
+def test_weight_sort_auto_runs_the_whole_stack_without_prompts(monkeypatch, tmp_path):
+    played, rows = _run_replay_stack(
+        monkeypatch, tmp_path, readings=(0.0, 1.0, 2.0, 2.0, 1.0), allow_input=False,
+        auto=True, true_masses_g=[30, 50, 50, 30],
+        pick_episodes=[0, 1, 2, 3], place_left_episodes=[4, 5], place_right_episodes=[6, 7],
+    )
+    assert len(played) == 8 and len(rows) == 4
+    assert [r["true_mass_g"] for r in rows] == ["30.0", "50.0", "50.0", "30.0"]
+    assert [r["bin"] for r in rows] == ["left", "right", "right", "left"]
+    # every weighing (1 empty + 4 objects) is kept for diagnosis
+    with open(tmp_path / "weighings.csv", newline="") as f:
+        weighings = list(csv.DictReader(f))
+    assert [(w["trial"], w["kind"]) for w in weighings] == [
+        ("0", "empty"), ("0", "object"), ("1", "object"), ("2", "object"), ("3", "object")]
+    assert [float(w["fz_slef_up"]) for w in weighings] == [0.0, 1.0, 2.0, 2.0, 1.0]
+
+
+def test_true_masses_fill_an_empty_answer_at_the_prompt(monkeypatch, tmp_path):
+    _, rows = _run_replay_stack(
+        monkeypatch, tmp_path, readings=(0.0, 1.0, 2.0), true_masses_g=[30, 50],
+        pick_episodes=[0, 1], place_left_episodes=[4, 5], place_right_episodes=[6, 7],
+    )
+    assert [r["true_mass_g"] for r in rows] == ["30.0", "50.0"]
+
+
+def test_auto_config_needs_a_definite_end():
+    base = {"weigh_session_dir": "x", "pick_source": "replay", "place_source": "replay", "replay_repo_id": "u/d",
+            "place_left_episode": 2, "place_right_episode": 3, "auto": True}
+    with pytest.raises(ValueError, match="definite end"):
+        WeightSortStrategyConfig(**{**base, "pick_episode": 0}).validate()
+    WeightSortStrategyConfig(**{**base, "pick_episode": 0, "n_trials": 4}).validate()
+    WeightSortStrategyConfig(**{**base, "pick_episodes": [0, 1]}).validate()
+    with pytest.raises(ValueError, match="true_masses_g"):
+        WeightSortStrategyConfig(**{**base, "pick_episodes": [0], "true_masses_g": [0.0]}).validate()
+
+
+def test_place_episodes_config():
+    ok = {"weigh_session_dir": "x", "pick_source": "replay", "place_source": "replay", "replay_repo_id": "u/d",
+          "pick_episodes": [0, 1], "place_left_episodes": [4, 5], "place_right_episodes": [6, 7]}
+    cfg = WeightSortStrategyConfig(**ok)
+    cfg.validate()
+    assert cfg.replay_episodes() == {"pick_0": 0, "pick_1": 1, "place_left_0": 4, "place_left_1": 5,
+                                     "place_right_0": 6, "place_right_1": 7}
+    assert cfg.place_clip_name("left", 1) == "place_left_1"
+    mixed = WeightSortStrategyConfig(**{**ok, "place_right_episodes": [], "place_right_episode": 3})
+    mixed.validate()  # one bin with a list, the other with a single clip
+    assert mixed.place_clip_name("right", 1) == "place_right"
+    with pytest.raises(ValueError, match="not both"):
+        WeightSortStrategyConfig(**{**ok, "place_left_episode": 4}).validate()
+    with pytest.raises(ValueError, match=">= 0"):
+        WeightSortStrategyConfig(**{**ok, "place_left_episodes": [4, -1]}).validate()
+    with pytest.raises(ValueError, match="place_source=replay"):
+        WeightSortStrategyConfig(**{**ok, "place_source": "policy", "pick_source": "policy",
+                                    "pick_episodes": []}).validate()
+
+
 @pytest.mark.dataset
 def test_load_replay_clip_from_dataset(tmp_path):
     from lerobot.datasets import LeRobotDataset
@@ -812,3 +964,85 @@ def test_stage_outputs_are_labelled_and_read():
         policy=SimpleNamespace(output_features={"action": SimpleNamespace(shape=(6,))}))),
         data=SimpleNamespace(ordered_action_keys=list(NAMES)))
     assert ws.WeightSortStrategy._attach_stage_outputs(plain) is False
+
+
+def _scripted_module():
+    import importlib.util
+
+    path = Path(__file__).parents[3] / "scripts" / "hpi_sort_by_weight_scripted.py"
+    spec = importlib.util.spec_from_file_location("hpi_sort_by_weight_scripted", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_scripted_observed_robot_forwards_and_calls_hooks():
+    module = _scripted_module()
+    robot = _ArmWithGripperCurrent(_pos(POSE))
+    robot.bus = "the bus"
+    observed = module.ObservedRobot(robot)
+    seen, ticks = [], []
+    observed.observation_hooks.append(seen.append)
+    observed.tick_hooks.append(lambda obs, action: ticks.append((obs["elbow_flex.pos"], action)))
+    obs = observed.get_observation()
+    assert obs["gripper.current_raw"] == 20.0 and seen == [obs]  # the robot's own observation (gripper < 35)
+    observed.send_action({"elbow_flex.pos": 31.0})
+    assert robot.sent[-1] == {"elbow_flex.pos": 31.0}
+    assert ticks == [(31.0, {"elbow_flex.pos": 31.0})]  # observation read after the command
+    assert len(seen) == 2
+    assert observed.bus == "the bus"  # anything else is forwarded
+
+
+def test_scripted_rerun_hooks_log_without_a_viewer():
+    rr = pytest.importorskip("rerun")
+    module = _scripted_module()
+    rr.init("weight_sort_test")
+    rr.memory_recording()  # nothing is spawned or sent
+    module.log_rerun_observation(_pos(POSE))
+    module.log_rerun_action(_pos(POSE), {"elbow_flex.pos": 31.0})
+
+
+def test_weigh_routine_read_calls_the_observer():
+    from lerobot.robots.so_follower.dynamics.weigh_routine import WeighRoutine, WeighRoutineConfig
+
+    seen = []
+    routine = WeighRoutine(_ArmWithGripperCurrent(_pos(POSE)), lambda obs: {**obs, "processed": True}, None,
+                           WeighRoutineConfig())
+    routine.read()
+    routine.observer = seen.append
+    out = routine.read()
+    assert seen == [out] and out["processed"]
+
+
+def test_scripted_cli_parses_display_options():
+    import draccus
+
+    module = _scripted_module()
+    args = ["--robot.type=so101_follower", "--robot.port=/dev/null", "--robot.id=orange_robot",
+            "--display_data=true", "--strategy.weigh_session_dir=s"]
+    cfg = draccus.parse(module.ScriptedSortConfig, args=args)
+    assert cfg.display_data and cfg.display_ip is None
+
+
+class _FlickeringGripperArm(_ArmWithGripperCurrent):
+    """Holding current that reads 0 on every 4th observation, as the real gripper sometimes does."""
+
+    calls = 0
+
+    def get_observation(self):
+        obs = super().get_observation()
+        self.calls += 1
+        if self.calls % 4 == 0:
+            obs["gripper.current_raw"] = 0.0
+        return obs
+
+
+def test_grip_checks_survive_single_zero_current_readings(monkeypatch, tmp_path):
+    """Regression (2026-12-08): the pick and grip checks read the current once, so a momentary 0 while
+    the box was held failed good picks. They now judge the median over ~0.3 s."""
+    _, rows = _run_replay_stack(
+        monkeypatch, tmp_path, readings=(0.0, 1.0, 2.0, 1.0, 2.0), robot_cls=_FlickeringGripperArm,
+        pick_episodes=[0, 1, 2, 3], place_left_episodes=[4, 5], place_right_episodes=[6, 7],
+    )
+    assert [r["pick_ok"] for r in rows] == ["1", "1", "1", "1"]
+    assert [r["bin"] for r in rows] == ["left", "right", "left", "right"]

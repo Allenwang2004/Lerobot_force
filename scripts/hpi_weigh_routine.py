@@ -178,16 +178,19 @@ def cmd_measure(args: argparse.Namespace) -> None:
         obs_pipeline, est_info = make_observation_pipeline(robot, args)
         routine = WeighRoutine(robot, obs_pipeline, build_pinocchio_context("so101_follower"), cfg)
 
+        # Arrive at the weigh pose with the elbow coming from a larger angle, like every weighing
+        # (WeighRoutineConfig.elbow_approach_from_deg): the still elbow's reading depends on it.
         if args.gripper_mode == "close":
             q_open = q_pose.copy()
             q_open[5] = args.gripper_open_pos
-            routine.move_to(q_open)
+            routine.approach(q_open)
             prompt = "empty: nothing between the fingers" if args.label == "empty" else "put the item between the fingers"
             input(f"[{args.label}] {prompt}, then press Enter to close the gripper... ")
             q_pose[5] = args.gripper_close_pos
+            routine.move_to(q_pose)  # the arm is already there: only the gripper closes
         else:
             q_pose[5] = routine.current_positions()[5]
-        routine.move_to(q_pose)
+            routine.approach(q_pose)
 
         grip_cur = gripper_current(robot)
         squeezing = grip_cur > args.holding_min_gripper_current

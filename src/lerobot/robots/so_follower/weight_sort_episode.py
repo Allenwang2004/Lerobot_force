@@ -39,6 +39,7 @@ from .dynamics.weigh_routine import (
     FEATURES,
     STROKE_JOINTS,
     WeighRoutineConfig,
+    approach_waypoints,
     build_stroke_trajectory,
     run_means,
     summarize_strokes,
@@ -88,22 +89,43 @@ class GraspDetector:
         self._ready = True
         self._z_grasp = None
         self._since = None
+        # What the last update saw, for the operator's status line (not used by the decision).
+        self.last_current: float | None = None
+        self.last_lift_m: float | None = None  # TCP height above the squeeze start; None = not squeezing
+        self.last_held_s = 0.0  # how long squeeze + lift have held so far
 
     def update(self, t: float, gripper_current: float, tcp_z: float) -> bool:
         """Feed one sample (time s, raw gripper current, TCP height m); True once grasped."""
         if not self._ready:
             raise RuntimeError("GraspDetector.reset() must be called first")
+        self.last_current = gripper_current
+        self.last_held_s = 0.0
         if gripper_current <= self.min_current:
             self._z_grasp = None  # squeeze lost: the next squeeze is a new grasp
             self._since = None
+            self.last_lift_m = None
             return False
         if self._z_grasp is None:
             self._z_grasp = tcp_z
-        if tcp_z - self._z_grasp < self.lift_min_m:
+        self.last_lift_m = tcp_z - self._z_grasp
+        if self.last_lift_m < self.lift_min_m:
             self._since = None
             return False
         self._since = t if self._since is None else self._since
-        return t - self._since >= self.hold_s
+        self.last_held_s = t - self._since
+        return self.last_held_s >= self.hold_s
+
+    def status(self) -> str:
+        """One-line summary of the last update for the operator: what is still missing."""
+        if self.last_current is None:
+            return "pick: waiting for data"
+        current = f"grip current {self.last_current:5.1f} (need > {self.min_current:g})"
+        if self.last_lift_m is None:
+            return f"pick: {current} -> close the leader gripper more"
+        lift = f"lift since grasp {self.last_lift_m * 100:5.1f} cm (need {self.lift_min_m * 100:.1f})"
+        if self.last_lift_m < self.lift_min_m:
+            return f"pick: {current} | {lift} -> lift higher"
+        return f"pick: {current} | {lift} | holding {self.last_held_s:.1f}/{self.hold_s:.1f} s -> keep still"
 
 
 def linear_joint_path(start: np.ndarray, goal: np.ndarray, speed_deg_s: float, fps: float) -> np.ndarray:
@@ -373,7 +395,9 @@ class FullEpisodeController:
     align_tol_deg: float = 3.0
     align_gripper_tol: float = 2.0
     align_hold_s: float = 1.0
-    report: Callable[[str], None] = print
+    # Messages carry their own newlines; status lines start with "\r" and are overwritten in place.
+    report: Callable[[str], None] = field(default=lambda text: print(text, end="", flush=True))
+    status_period_s: float = 0.25  # how often the pick status line is refreshed
     # Where the place must end (as in the sim, sim/scripts/generate_demos.py): above the stack at
     # the next box's ready point, or at the rest pose after the stack's last box. None: no check.
     end_pose: EndPoseCheck | None = None
@@ -396,6 +420,7 @@ class FullEpisodeController:
         self._sent: tuple[str, int] | None = None  # weigh phase / stroke of the last sent target
         self._log: dict[str, list] = {"phase": [], "stroke": [], "tcp_z": [], **{f: [] for f in FEATURES}}
         self._aligned_since: float | None = None
+        self._status_at: float | None = None
 
     # ------------------------------------------------------------------ per tick
 
@@ -413,6 +438,9 @@ class FullEpisodeController:
         if self.phase == PICK:
             if self._detector.update(t, float(obs["gripper.current_raw"]), self.tcp_z(q)):
                 self._begin_program(_positions(leader))
+            elif self._status_at is None or t - self._status_at >= self.status_period_s:
+                self._status_at = t
+                self.report(f"\r{self._detector.status():<118}")
             return self._recorded(ControlStep("teleop"))
 
         if self.phase in (TO_WEIGH, WEIGH):
@@ -471,7 +499,13 @@ class FullEpisodeController:
         """
         bottom = self.weigh_pose.copy()
         bottom[5] = start[5]  # keep squeezing as hard as the operator did
-        approach = linear_joint_path(start, bottom, self.weigh.approach_speed_deg_s, self.weigh.fps)
+        # The elbow arrives from a larger angle, as in every weighing (approach_waypoints): after a
+        # lift it would otherwise come from below and read the still elbow in the other friction state.
+        approach_legs, leg_start = [], np.asarray(start, dtype=float)
+        for waypoint in approach_waypoints(leg_start, bottom, self.weigh.elbow_approach_from_deg):
+            approach_legs.append(linear_joint_path(leg_start, waypoint, self.weigh.approach_speed_deg_s, self.weigh.fps))
+            leg_start = waypoint
+        approach = np.concatenate(approach_legs)
         top = np.asarray(self.stroke_top(bottom), dtype=float)
         targets, phases, strokes = build_stroke_trajectory(bottom, top, self.weigh)
         self._queue = [(q, "approach", -1) for q in approach]

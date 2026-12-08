@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from lerobot.robots.so_follower.dynamics.weigh_routine import WeighRoutineConfig
 from lerobot.robots.so_follower.leader_alignment import SO_MOTORS
@@ -122,6 +123,57 @@ def test_full_episode_segments():
     n_hold = round(WEIGH.hold_s * FPS)
     assert blocks[0][0] == seg["weigh"][0] + round(WEIGH.warmup_s * FPS)
     assert blocks[-1][1] + n_hold == seg["weigh"][1]
+
+
+def _program_elbow_targets(start_elbow: float) -> list[float]:
+    """Elbow targets the controller queues for the move to the weigh pose after a lift."""
+    ctl = _controller()
+    ctl.start_episode()
+    q = np.array([20.0, 30.0, start_elbow, -30.0, 90.0, 5.0])
+    leader = {f"{m}.pos": float(v) for m, v in zip(SO_MOTORS, q, strict=True)}
+    t = 0.0
+    while ctl.phase == "pick":
+        ctl.step(_values(q), leader, t)
+        t += 1 / FPS
+        q[1] -= 1.0  # lift 1 cm per tick
+    return [float(target[2]) for target, phase, _ in ctl._queue if phase == "approach"]
+
+
+def test_move_to_weigh_brings_the_elbow_from_above():
+    lead = WEIGH.elbow_approach_from_deg
+    from_below = _program_elbow_targets(start_elbow=40.0)  # POSE elbow is 60
+    peak = from_below.index(max(from_below))
+    assert from_below[peak] == pytest.approx(POSE[2] + lead)  # goes past the target first
+    assert np.all(np.diff(from_below[peak:]) <= 1e-9)  # then only down
+    assert from_below[-1] == pytest.approx(POSE[2])
+    from_above = _program_elbow_targets(start_elbow=90.0)
+    assert np.all(np.diff(from_above) <= 1e-9)  # straight down, no detour
+    assert max(from_above) < 90.0 and from_above[-1] == pytest.approx(POSE[2])
+
+
+def test_pick_status_line_is_rate_limited_in_place_and_stops_at_lift():
+    lines: list[str] = []
+    ctl = FullEpisodeController(weigh_pose=POSE, tcp_z=_tcp_z, stroke_top=_stroke_top, weigh=WEIGH,
+                                report=lines.append, status_period_s=0.25)
+    ctl.start_episode()
+    q = np.array([20.0, 30.0, 70.0, -30.0, 90.0, 5.0])
+    leader = {f"{m}.pos": float(v) for m, v in zip(SO_MOTORS, q, strict=True)}
+    t = 0.0
+    for _ in range(30):  # 1 s at 30 Hz, gripper not squeezing
+        ctl.step(_values(q, current=4.0), leader, t)
+        t += 1 / FPS
+    status = [s for s in lines if s.startswith("\r")]
+    assert 4 <= len(status) <= 5  # about one every 0.25 s, not one per tick
+    assert all("\n" not in s for s in status)  # overwritten in place
+    assert "4.0" in status[-1] and "close the leader gripper more" in status[-1]
+
+    lift = q.copy()
+    while ctl.phase == "pick":
+        ctl.step(_values(lift), leader, t)
+        t += 1 / FPS
+        lift[1] -= 1.0
+    assert any("lift higher" in s for s in lines)
+    assert lines[-1].startswith("\nLifted")  # no status line after the program took over
 
 
 def test_episode_ending_before_place_is_incomplete():

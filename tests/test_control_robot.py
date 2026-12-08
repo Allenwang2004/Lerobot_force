@@ -255,3 +255,51 @@ def test_record_loop_without_a_teleoperator_paces_and_terminates():
 
     # 0.1 s at 30 Hz is 3 ticks; the upper bound is what proves the phase was paced.
     assert 1 <= calls <= 6
+
+
+def test_record_loop_controller_clock_runs_during_unrecorded_ticks():
+    """Regression (weight sorting, 2026-12-08): unrecorded "pause" ticks (the leader alignment)
+    add to the episode's paused time, and the controller was given episode time minus that, so
+    its clock stood still and "aligned for 1 s" was never reached on the robot."""
+    from types import SimpleNamespace
+
+    from lerobot.robots.so_follower.weight_sort_episode import ControlStep
+    from lerobot.teleoperators import make_teleoperator_from_config
+
+    robot = make_robot_from_config(MockRobotConfig())
+    teleop = make_teleoperator_from_config(MockTeleopConfig())
+    robot.connect()
+    teleop.connect()
+    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
+    events = {"exit_early": False, "stop_recording": False, "rerecord_episode": False}
+    times: list[float] = []
+
+    class PausingController:  # like the alignment phase: hold the arm, record nothing
+        def step(self, obs, act, t):
+            times.append(t)
+            if len(times) >= 10:
+                events["exit_early"] = True
+            return ControlStep("pause", dict(act))
+
+        def end_blocker(self):
+            return None
+
+    try:
+        record_loop(
+            robot=robot,
+            events=events,
+            fps=30,
+            teleop_action_processor=teleop_action_processor,
+            robot_action_processor=robot_action_processor,
+            robot_observation_processor=robot_observation_processor,
+            dataset=SimpleNamespace(features={}, fps=30),
+            teleop=teleop,
+            control_time_s=5.0,
+            controller=PausingController(),
+        )
+    finally:
+        robot.disconnect()
+        teleop.disconnect()
+
+    assert len(times) == 10
+    assert times[-1] - times[0] >= 0.8 * 9 / 30  # 9 ticks at 30 Hz: the clock advanced

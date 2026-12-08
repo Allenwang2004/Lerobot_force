@@ -229,7 +229,7 @@ def _weigh_empty_reference(
     from lerobot.robots.so_follower.weight_sort_episode import weighing_summaries
 
     input("Empty reference: make sure the gripper holds nothing, then press Enter... ")
-    routine.move_to(bottom, start=read_goal_positions(robot))
+    routine.approach(bottom, start=read_goal_positions(robot))  # elbow from above, as every weighing
     summary = weighing_summaries(routine.run(bottom).frames, routine.cfg)
     logging.info("Empty reference: %s", {k: round(v, 4) for k, v in summary["weigh_means"].items()})
     print("Move the leader arm to match the follower (errors in deg, leader - follower):")
@@ -302,7 +302,9 @@ class WeightSortRecordConfig:
     # --n_strokes 2 --warmup_s 0.5).
     n_strokes: int = 2
     warmup_s: float = 0.5
-    # Weigh the empty, closed gripper (not recorded) before the first episode and every N episodes
+    # Weigh the empty, closed gripper (not recorded) before the first episode and every N episodes.
+    # 0 = never: recording starts directly, but the weight classifier
+    # (scripts/hpi_train_weight_classifier.py) needs these references and cannot use the episodes.
     empty_reference_every: int = 10
     # Boxes per stack: episode i is box (i mod n) + 1 of its stack. The place of boxes 1..n-1 must
     # end at the next box's ready point above the stack, the last one at the rest pose (as in the
@@ -526,7 +528,10 @@ def record_loop(
                 action_values = act_processed_teleop
                 robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
                 if controller is not None:
-                    step = controller.step(obs_processed, act, tick_start - start_episode_t - paused_s)
+                    # Wall time since the episode started, NOT minus paused_s: the alignment ticks are
+                    # unrecorded (they add to paused_s), so the episode clock stands still during them,
+                    # and the controller's "aligned for align_hold_s" check could never be met.
+                    step = controller.step(obs_processed, act, tick_start - start_episode_t)
                     if step.mode != "teleop":
                         action_values = step.action
                         robot_action_to_send = robot_action_processor((step.action, obs))
@@ -803,7 +808,9 @@ def record(
                         break
                     timer.restart()  # the preparation is not loop time
                 if controller is not None:
-                    if empty_reference is None or episodes_since_empty >= sort.empty_reference_every:
+                    if sort.empty_reference_every > 0 and (
+                        empty_reference is None or episodes_since_empty >= sort.empty_reference_every
+                    ):
                         empty_reference = _weigh_empty_reference(robot, teleop, routine, empty_bottom, cfg, events)
                         if empty_reference is None:
                             break

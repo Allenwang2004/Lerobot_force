@@ -61,9 +61,33 @@ class WeighRoutineConfig:
     edge_s: float = 0.25  # dropped from the start of every up/down stroke
     warmup_s: float = 2.0  # still at the weigh pose before the first stroke (estimator settles)
     approach_speed_deg_s: float = 20.0  # joint speed limit when moving to the weigh pose
+    # The strokes move only the shoulder: the elbow stays still for the whole weighing, so its
+    # torque reading depends on which way it last moved (gear friction holds part of the load,
+    # E032). Every weighing therefore brings the elbow into the weigh pose from a LARGER angle
+    # (as the move from the home pose does): starting below target + this, it first goes there.
+    # 2026-12-08, plan B: arriving from below read 50 g as lighter than 30 g. 0 disables.
+    elbow_approach_from_deg: float = 8.0
     fps: float = 30.0
     ik_max_iter: int = 50
     ik_tol_m: float = 1e-4
+
+
+ELBOW = "elbow_flex"
+
+
+def approach_waypoints(start_deg: np.ndarray, target_deg: np.ndarray, elbow_from_deg: float) -> list[np.ndarray]:
+    """Waypoints (6,) deg from ``start_deg`` to ``target_deg`` so the elbow arrives from above.
+
+    One waypoint (the target) when the elbow already starts at least ``elbow_from_deg`` above
+    its target angle; otherwise first the target with the elbow ``elbow_from_deg`` higher.
+    """
+    target = np.asarray(target_deg, dtype=float)
+    k = ARM_JOINTS.index(ELBOW)
+    if elbow_from_deg <= 0 or float(np.asarray(start_deg, dtype=float)[k]) >= target[k] + elbow_from_deg:
+        return [target]
+    via = target.copy()
+    via[k] += elbow_from_deg
+    return [via, target]
 
 
 # ---------------------------------------------------------------------------
@@ -357,10 +381,15 @@ class WeighRoutine:
         self.pin_ctx = pin_ctx
         self.cfg = cfg
         self.motor_names = ARM_JOINTS + ["gripper"]
+        # Called with every estimator-processed observation (e.g. to show the weighing in Rerun).
+        self.observer: Any = None
 
     def read(self) -> dict[str, Any]:
         """One raw robot observation passed through the estimator pipeline."""
-        return self.observation_pipeline(self.robot.get_observation())
+        observation = self.observation_pipeline(self.robot.get_observation())
+        if self.observer is not None:
+            self.observer(observation)
+        return observation
 
     def current_positions(self) -> np.ndarray:
         obs = self.robot.get_observation()
@@ -386,6 +415,24 @@ class WeighRoutine:
             self.robot, target, speed_per_s=self.cfg.approach_speed_deg_s, fps=self.cfg.fps, on_step=self.read,
             start=start, immediate=("gripper.pos",) if gripper_immediate else (),
         )
+
+    def approach(
+        self, q_target_deg: np.ndarray, start: dict[str, float] | None = None, gripper_immediate: bool = False
+    ) -> None:
+        """Move to the weigh pose with the elbow arriving from a larger angle (``approach_waypoints``).
+
+        Use this, not :meth:`move_to`, for the move that ends where the strokes start, so every
+        weighing (reference session, empty reference, object) leaves the still elbow in the same
+        friction state. A second leg starts from the first leg's goal, not the measured pose.
+        """
+        begin = (
+            np.array([float(start[f"{m}.pos"]) for m in self.motor_names])
+            if start is not None
+            else self.current_positions()
+        )
+        for q in approach_waypoints(begin, q_target_deg, self.cfg.elbow_approach_from_deg):
+            self.move_to(q, start=start, gripper_immediate=gripper_immediate)
+            start = {f"{m}.pos": float(v) for m, v in zip(self.motor_names, q, strict=True)}
 
     def run(self, q_bottom_deg: np.ndarray) -> WeighRunResult:
         """Execute warm-up + strokes from ``q_bottom_deg`` and return per-frame logs and stroke means.
